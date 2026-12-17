@@ -11,17 +11,6 @@ use crate::gen_dsl::lang::struct_def::StructDef;
 use crate::gen_dsl::lang::sym::{Sym, SymGen};
 use crate::gen_dsl::passes::TransformError;
 
-fn render(sym: &Sym) -> String {
-    match &sym.name {
-        Some(n) => n.clone(),
-        None => sym.num.to_string(),
-    }
-}
-
-fn find_struct<'a>(structs: &'a [(Sym, StructDef)], tag: &Sym) -> Option<&'a StructDef> {
-    structs.iter().find(|(s, _)| s == tag).map(|(_, d)| d)
-}
-
 #[derive(Default)]
 struct Names {
     members: BTreeMap<(Sym, Id), Sym>,
@@ -32,14 +21,14 @@ impl Names {
     fn member(&mut self, syms: &mut SymGen, parent: &Sym, member: &Id) -> Sym {
         self.members
             .entry((parent.clone(), member.clone()))
-            .or_insert_with(|| syms.fresh(&format!("{}_{}", render(parent), member.0)))
+            .or_insert_with(|| syms.fresh(&format!("{}_{}", parent.pp_string(), member.0)))
             .clone()
     }
 
     fn item(&mut self, syms: &mut SymGen, parent: &Sym, index: usize) -> Sym {
         self.items
             .entry((parent.clone(), index))
-            .or_insert_with(|| syms.fresh(&format!("{}_{}", render(parent), index)))
+            .or_insert_with(|| syms.fresh(&format!("{}_{}", parent.pp_string(), index)))
             .clone()
     }
 }
@@ -160,7 +149,7 @@ fn transform_iarg(
 ) -> Result<NewArgs, TransformError> {
     match arg_bt {
         BaseType::Struct(tag) => {
-            let def = find_struct(structs, tag)
+            let def = StructDef::find_in(structs, tag)
                 .ok_or_else(|| TransformError::UnknownStruct { tag: tag.clone() })?;
             let mut members = Vec::new();
             for (member, sct) in &def.members {
@@ -416,7 +405,7 @@ fn transform_it(
 ) -> Result<(), TransformError> {
     match bt {
         BaseType::Struct(tag) => {
-            let def = find_struct(structs, tag)
+            let def = StructDef::find_in(structs, tag)
                 .ok_or_else(|| TransformError::UnknownStruct { tag: tag.clone() })?;
             for (member, sct) in &def.members {
                 let member_bt = sct
@@ -512,7 +501,7 @@ fn c_types_of_new_args(
     match na {
         NewArgs::Leaf(sym, _) => out.push((sym.clone(), ct.clone())),
         NewArgs::Struct(tag, members) => {
-            let def = find_struct(structs, tag)
+            let def = StructDef::find_in(structs, tag)
                 .ok_or_else(|| TransformError::UnknownStruct { tag: tag.clone() })?;
             debug_assert_eq!(
                 members.len(),
@@ -565,7 +554,8 @@ fn transform_gd(
         .map(|cts| {
             let mut out = Vec::new();
             for (param, ct) in cts {
-                match xds.iter().find(|(x, _)| render(x) == render(param)) {
+                let param_pp = param.pp_string();
+                match xds.iter().find(|(x, _)| x.pp_string() == param_pp) {
                     Some((_, na)) => c_types_of_new_args(structs, na, ct, param, &mut out)?,
                     None => out.push((param.clone(), ct.clone())),
                 }

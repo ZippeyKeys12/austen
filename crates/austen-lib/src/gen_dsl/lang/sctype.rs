@@ -147,6 +147,7 @@ impl Sctype {
     pub fn to_base_type(&self) -> Option<BaseType> {
         match self {
             Sctype::Void => Some(BaseType::Unit),
+            Sctype::Integer(IntegerType::Bool) => Some(BaseType::Bool),
             Sctype::Integer(it) => {
                 let sign = if it.is_signed()? {
                     Sign::Signed

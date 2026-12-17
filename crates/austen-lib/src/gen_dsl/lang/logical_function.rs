@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::gen_dsl::lang::base_type::BaseType;
+use crate::gen_dsl::lang::call_graph::CallGraph;
 use crate::gen_dsl::lang::free_vars::bound_by_pattern;
 use crate::gen_dsl::lang::index_term::{IndexTerm, Term};
 use crate::gen_dsl::lang::sym::{Sym, SymMap, SymSet};
@@ -49,13 +50,15 @@ pub enum FunctionTableError {
 }
 
 pub fn well_formed(functions: &[(Sym, LogicalFunctionDef)]) -> Result<(), FunctionTableError> {
-    let graph = DefGraph::of(functions);
-    let cyclic = graph.cyclic_members();
+    let edges = def_calls(functions);
+    let calls = CallGraph::new(&edges);
     for (name, _) in functions {
-        if let Some(group) = cyclic.get(name) {
+        if let Some(group) = calls.recursive_component(name) {
+            let mut group: Vec<Sym> = group.iter().map(|&member| member.clone()).collect();
+            group.sort();
             return Err(FunctionTableError::CyclicDef {
                 name: name.clone(),
-                group: group.clone(),
+                group,
             });
         }
     }
@@ -63,12 +66,11 @@ pub fn well_formed(functions: &[(Sym, LogicalFunctionDef)]) -> Result<(), Functi
 }
 
 pub fn unfoldable_defs(functions: &[(Sym, LogicalFunctionDef)]) -> SymSet {
-    let graph = DefGraph::of(functions);
-    let cyclic = graph.cyclic_members();
-    graph
-        .names
-        .iter()
-        .filter(|name| !cyclic.contains_key(*name))
+    let edges = def_calls(functions);
+    let calls = CallGraph::new(&edges);
+    edges
+        .keys()
+        .filter(|name| !calls.is_recursive(name))
         .cloned()
         .collect()
 }
@@ -168,104 +170,21 @@ fn scan_body(it: &IndexTerm, applied: &mut SymSet, bound: &mut SymSet) {
     }
 }
 
-struct DefGraph {
-    names: Vec<Sym>,
-    edges: Vec<Vec<usize>>,
-}
-
-impl DefGraph {
-    fn of(functions: &[(Sym, LogicalFunctionDef)]) -> DefGraph {
-        let mut index: SymMap<usize> = SymMap::new();
-        let mut names = Vec::new();
-        let mut bodies = Vec::new();
-        for (name, def) in functions {
-            if index.contains_key(name) {
-                continue;
-            }
-            if let Some(FunctionBody::Def(body)) = &def.body {
-                index.insert(name.clone(), names.len());
-                names.push(name.clone());
-                bodies.push(body);
-            }
+fn def_calls(functions: &[(Sym, LogicalFunctionDef)]) -> SymMap<Vec<Sym>> {
+    let mut bodies: SymMap<&IndexTerm> = SymMap::new();
+    for (name, def) in functions {
+        if let Some(FunctionBody::Def(body)) = &def.body {
+            bodies.entry(name.clone()).or_insert(body);
         }
-        let edges = bodies
-            .iter()
-            .map(|body| {
-                let mut applied = SymSet::new();
-                let mut bound = SymSet::new();
-                scan_body(body, &mut applied, &mut bound);
-                applied
-                    .iter()
-                    .filter_map(|g| index.get(g).copied())
-                    .collect()
-            })
-            .collect();
-        DefGraph { names, edges }
     }
-
-    fn cyclic_members(&self) -> SymMap<Vec<Sym>> {
-        const UNVISITED: usize = usize::MAX;
-        let n = self.names.len();
-        let mut index = vec![UNVISITED; n];
-        let mut low = vec![0usize; n];
-        let mut on_stack = vec![false; n];
-        let mut stack: Vec<usize> = Vec::new();
-        let mut next = 0usize;
-        let mut out: SymMap<Vec<Sym>> = SymMap::new();
-        let mut call: Vec<(usize, usize)> = Vec::new();
-
-        for root in 0..n {
-            if index[root] != UNVISITED {
-                continue;
-            }
-            index[root] = next;
-            low[root] = next;
-            next += 1;
-            stack.push(root);
-            on_stack[root] = true;
-            call.push((root, 0));
-            while let Some(frame) = call.last_mut() {
-                let v = frame.0;
-                if frame.1 < self.edges[v].len() {
-                    let w = self.edges[v][frame.1];
-                    frame.1 += 1;
-                    if index[w] == UNVISITED {
-                        index[w] = next;
-                        low[w] = next;
-                        next += 1;
-                        stack.push(w);
-                        on_stack[w] = true;
-                        call.push((w, 0));
-                    } else if on_stack[w] {
-                        low[v] = low[v].min(index[w]);
-                    }
-                } else {
-                    call.pop();
-                    if let Some(parent) = call.last() {
-                        low[parent.0] = low[parent.0].min(low[v]);
-                    }
-                    if low[v] == index[v] {
-                        let mut component = Vec::new();
-                        loop {
-                            let w = stack.pop().expect("Tarjan stack holds the component");
-                            on_stack[w] = false;
-                            component.push(w);
-                            if w == v {
-                                break;
-                            }
-                        }
-                        if component.len() > 1 || self.edges[v].contains(&v) {
-                            let mut group: Vec<Sym> =
-                                component.iter().map(|w| self.names[*w].clone()).collect();
-                            group.sort();
-                            for w in &component {
-                                out.insert(self.names[*w].clone(), group.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
+    bodies
+        .iter()
+        .map(|(name, body)| {
+            let mut applied = SymSet::new();
+            let mut bound = SymSet::new();
+            scan_body(body, &mut applied, &mut bound);
+            applied.retain(|callee| bodies.contains_key(callee));
+            (name.clone(), applied.into_iter().collect())
+        })
+        .collect()
 }

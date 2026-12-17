@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +14,7 @@ use austen_lib::observe::report::{
 use austen_lib::observe::{Reporter, RunEvent, RunObserver};
 use austen_lib::shrink::Shrinker;
 use austen_lib::tools::discovery::{is_executable, on_path};
+use austen_lib::tools::process::{BoundedOutputError, bounded_output};
 
 use crate::args::{ShrinkChoice, Target};
 use crate::runtime::Runtime;
@@ -296,16 +296,14 @@ fn initial(t: &TestArgs) -> RunProvenance {
         .flat_map(austen_lib::Schedule::profiles)
         .fold(PassProfile::NONE, PassProfile::union);
     let options = t.pass_options;
-    let (mode, seed, replay, record) = match &t.mode {
+    let (seed, replay, record) = match &t.mode {
         TestMode::Campaign { seed, record, .. } => (
-            "campaign",
             t.descriptor().generic_seed.then_some(*seed),
             None,
             record.clone(),
         ),
-        TestMode::Replay { tape, record } => ("replay", None, Some(tape.clone()), record.clone()),
-        TestMode::Build => ("build", None, None, None),
-        TestMode::SingleInput { .. } => ("single-input", None, None, None),
+        TestMode::Replay { tape, record } => (None, Some(tape.clone()), record.clone()),
+        TestMode::Build | TestMode::SingleInput { .. } => (None, None, None),
     };
     let selected_engine = t.schedule();
     let executable = std::env::current_exe().ok();
@@ -337,7 +335,7 @@ fn initial(t: &TestArgs) -> RunProvenance {
                 .collect(),
         ),
         configuration: CampaignConfiguration {
-            mode: mode.to_string(),
+            mode: crate::run_mode(t).token().to_string(),
             engine: selected_engine.map(|schedule| schedule.to_string()),
             external_mode: selected_engine.and_then(|schedule| {
                 schedule
@@ -351,6 +349,7 @@ fn initial(t: &TestArgs) -> RunProvenance {
             max_generator_size: t.reported_max_generator_size().map(|size| size.get()),
             chain_discard_limit: t.reported_chain_discard_limit().map(|limit| limit.get()),
             duration_seconds: t.mode.duration_secs(),
+            function_duration_seconds: t.function_duration_secs.map(std::num::NonZeroU64::get),
             seed,
             replay,
             record,
@@ -380,7 +379,7 @@ fn initial(t: &TestArgs) -> RunProvenance {
             production: ProductionConfiguration {
                 path_pruning: options.path_pruning,
                 smt_pruning: options.smt_pruning,
-                inline: options.inline.as_str().to_string(),
+                inline: options.inline.token().to_string(),
                 max_unfolds: options.max_unfolds,
                 experimental_product_arg_destruction: options.experimental_product_arg_destruction,
                 experimental_return_pruning: options.experimental_return_pruning,
@@ -441,156 +440,64 @@ fn resolve_program(program: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 const VERSION_BYTES: usize = 8192;
 
-#[cfg(unix)]
+fn describe_probe_error(error: BoundedOutputError) -> String {
+    match error {
+        BoundedOutputError::Spawn(source)
+        | BoundedOutputError::Read(source)
+        | BoundedOutputError::Wait(source) => source.to_string(),
+        BoundedOutputError::TooLarge(_) => {
+            format!("version output exceeded {VERSION_BYTES} bytes")
+        }
+        BoundedOutputError::TimedOut => format!(
+            "version query timed out after {} seconds",
+            VERSION_TIMEOUT.as_secs()
+        ),
+    }
+}
+
 fn probe_version(
     program: &Path,
     environment: &BTreeMap<String, String>,
     cwd: Option<&Path>,
     query: Query,
 ) -> Result<String, String> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
-
     let mut command = Command::new(program);
-    command
-        .arg(query.argument())
-        .envs(environment)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    command.arg(query.argument()).envs(environment);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let deadline = Instant::now() + VERSION_TIMEOUT;
-    let mut owns_child = true;
-    let outcome = (|| {
-        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
+    let output = bounded_output(
+        &mut command,
+        Instant::now() + VERSION_TIMEOUT,
+        VERSION_BYTES,
+    )
+    .map_err(describe_probe_error)?;
+    let status = output.status;
+    let text = [output.stdout, output.stderr]
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = anstream::adapter::strip_str(&text).to_string();
+    if let Query::HelpBanner(prefix) = query {
+        if (status.success() || status.code() == Some(1))
+            && let Some(banner) = text
+                .lines()
+                .find(|line| line.trim_start().starts_with(prefix))
+        {
+            return Ok(banner.trim().to_string());
         }
-        let mut outputs = [Vec::new(), Vec::new()];
-        let mut ended = [false, false];
-        loop {
-            for (index, reader) in [&mut stdout as &mut dyn Read, &mut stderr]
-                .into_iter()
-                .enumerate()
-            {
-                let mut buffer = [0; 1024];
-                match reader.read(&mut buffer) {
-                    Ok(0) => ended[index] = true,
-                    Ok(count) => {
-                        outputs[index].extend_from_slice(&buffer[..count]);
-                        if outputs[index].len() > VERSION_BYTES {
-                            return Err("version output exceeded 8192 bytes".to_string());
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-            if ended == [true, true]
-                && let Some(status) = peek_probe_exit(&child).map_err(|error| {
-                    if error.raw_os_error() == Some(libc::ECHILD) {
-                        owns_child = false;
-                    }
-                    error.to_string()
-                })?
-            {
-                let text = outputs
-                    .into_iter()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let text = anstream::adapter::strip_str(&text).to_string();
-                if let Query::HelpBanner(prefix) = query {
-                    if (status.success() || status.code() == Some(1))
-                        && let Some(banner) = text
-                            .lines()
-                            .find(|line| line.trim_start().starts_with(prefix))
-                    {
-                        return Ok(banner.trim().to_string());
-                    }
-                    return Err(format!(
-                        "help query returned no recognized version banner ({status})"
-                    ));
-                }
-                if !status.success() {
-                    return Err(format!("version query exited with {status}"));
-                }
-                return if text.is_empty() {
-                    Err("version query returned no output".to_string())
-                } else {
-                    Ok(text)
-                };
-            }
-            if Instant::now() >= deadline {
-                return Err("version query timed out after 2 seconds".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    })();
-    if owns_child {
-        let pid = child.id() as libc::pid_t;
-        if unsafe { libc::getpgid(pid) } == pid {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        return Err(format!(
+            "help query returned no recognized version banner ({status})"
+        ));
     }
-    outcome
-}
-
-#[cfg(unix)]
-fn peek_probe_exit(
-    child: &std::process::Child,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
-    use std::os::unix::process::ExitStatusExt;
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if result < 0 {
-        return Err(std::io::Error::last_os_error());
+    if !status.success() {
+        return Err(format!("version query exited with {status}"));
     }
-    if unsafe { info.si_pid() } == 0 {
-        return Ok(None);
+    if text.is_empty() {
+        Err("version query returned no output".to_string())
+    } else {
+        Ok(text)
     }
-    let status = unsafe { info.si_status() };
-    let raw = match info.si_code {
-        libc::CLD_EXITED => status << 8,
-        libc::CLD_KILLED => status,
-        libc::CLD_DUMPED => status | 0x80,
-        _ => {
-            return Err(std::io::Error::other(
-                "unexpected version-probe child status",
-            ));
-        }
-    };
-    Ok(Some(std::process::ExitStatus::from_raw(raw)))
-}
-
-#[cfg(not(unix))]
-fn probe_version(
-    _program: &Path,
-    _environment: &BTreeMap<String, String>,
-    _cwd: Option<&Path>,
-    _query: Query,
-) -> Result<String, String> {
-    Err("bounded version queries are unavailable on this platform".to_string())
 }

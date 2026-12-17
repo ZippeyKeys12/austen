@@ -7,8 +7,8 @@ use std::sync::{
 };
 
 pub use event::{
-    CampaignKind, CampaignSnapshot, InertCoverage, Outcome, Phase, RunEvent, RunMode, RunStarted,
-    SNAPSHOT_TICK, SuitePass, Warning,
+    CampaignKind, CampaignSnapshot, FunctionProgress, InertCoverage, Outcome, Phase, RunEvent,
+    RunMode, RunStarted, SNAPSHOT_TICK, SuitePass, Warning,
 };
 
 pub trait RunObserver: Send + Sync {
@@ -46,6 +46,13 @@ impl Reporter {
             started: std::time::Instant::now(),
         }
     }
+
+    pub fn inherit_stderr(&self) -> StderrGuard {
+        self.emit(|| RunEvent::StderrInherited { active: true });
+        StderrGuard {
+            reporter: self.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Reporter {
@@ -70,6 +77,18 @@ impl Drop for PhaseGuard<'_> {
         let (phase, elapsed) = (self.phase, self.started.elapsed());
         self.reporter
             .emit(|| RunEvent::PhaseFinished { phase, elapsed });
+    }
+}
+
+#[must_use = "keep the guard until the child has stopped using stderr"]
+pub struct StderrGuard {
+    reporter: Reporter,
+}
+
+impl Drop for StderrGuard {
+    fn drop(&mut self) {
+        self.reporter
+            .emit(|| RunEvent::StderrInherited { active: false });
     }
 }
 

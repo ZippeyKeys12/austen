@@ -1,4 +1,4 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -32,15 +32,31 @@ impl ProtectedPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Budget {
     Seconds(u64),
+    FunctionSeconds {
+        seconds: NonZeroU64,
+        functions: NonZeroUsize,
+    },
     Unbounded,
     Tape,
     Build,
 }
 
 impl Budget {
+    pub fn campaign_seconds(self) -> Option<u64> {
+        match self {
+            Budget::Seconds(seconds) => Some(seconds),
+            Budget::FunctionSeconds { .. } | Budget::Tape | Budget::Unbounded | Budget::Build => {
+                None
+            }
+        }
+    }
+
     pub fn seconds(self) -> Option<u64> {
         match self {
             Budget::Seconds(secs) => Some(secs),
+            Budget::FunctionSeconds { seconds, functions } => {
+                Some(seconds.get().saturating_mul(functions.get() as u64))
+            }
             Budget::Tape | Budget::Unbounded | Budget::Build => None,
         }
     }
@@ -57,7 +73,7 @@ pub fn resolve_corpus_snapshot_interval(explicit: Option<Duration>, budget: Budg
         return interval;
     }
 
-    let Budget::Seconds(seconds) = budget else {
+    let Some(seconds) = budget.seconds() else {
         return DEFAULT_CORPUS_SNAPSHOT_INTERVAL;
     };
     if seconds == 0 {
@@ -288,6 +304,8 @@ pub enum CampaignError {
     },
     #[error("the generator is structurally unrunnable: {0}")]
     Unrunnable(String),
+    #[error("no selected function has a runnable generator")]
+    NoRunnableGenerators,
     #[error("generator {generator} failed during {phase}: {message}")]
     Generator {
         generator: &'static str,

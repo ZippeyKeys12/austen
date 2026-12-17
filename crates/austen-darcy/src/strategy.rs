@@ -52,10 +52,10 @@ impl Strategy {
         &mut self,
         engine: MaxSatEngine,
         elapsed: Duration,
-        useful: bool,
+        use_measured_cost: bool,
         failure_cost: Duration,
     ) {
-        let elapsed = if useful {
+        let elapsed = if use_measured_cost {
             elapsed
         } else {
             elapsed.max(failure_cost)

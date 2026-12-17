@@ -2,12 +2,14 @@ use crate::gen_dsl::lang::gen_term::{GenTerm, GenTermKind};
 use crate::gen_dsl::lang::index_term::{BinOp, IndexTerm, Term};
 use crate::gen_dsl::lang::logical_constraint::LogicalConstraint;
 use crate::gen_dsl::lang::subst::Substitution;
-use crate::gen_dsl::lang::sym::{Sym, SymGen, SymSet};
+use crate::gen_dsl::lang::sym::{SymGen, SymSet};
 
 use super::choice_effects::ChoiceEffects;
 use super::flip_ifs::{selector_binder, split_dependencies};
-use super::lift::term_bytes;
+use super::lift::charge_copies;
+use super::normalize_scopes::is_write_fragment;
 use super::reorder::{Stmt, rebuild, stmt_binds, stmt_reads, stmts_of};
+use super::specialize_singleton::pinnable;
 
 const MAX_ROUNDS: usize = 10_000;
 
@@ -102,33 +104,34 @@ fn push(node: GenTerm, budget: &mut usize) -> GenTerm {
 }
 
 fn pinned_in(arm: &GenTerm) -> SymSet {
-    fn pins(it: &IndexTerm) -> Option<&Sym> {
-        match &it.term {
-            Term::Cast(_, inner) => inner.as_sym(),
-            _ => it.as_sym(),
-        }
-    }
     let mut pinned = SymSet::new();
-    let _: Result<GenTerm, std::convert::Infallible> = arm.clone().map_post(&mut |node| {
+    for node in arm.pre_order() {
         if let GenTermKind::Assert {
             constraint: LogicalConstraint::T(it),
             ..
         } = &node.term
             && let Term::Binop(BinOp::Eq, l, r) = &it.term
         {
-            pinned.extend(pins(l).into_iter().chain(pins(r)).cloned());
+            let sides = [pinnable(l, r), pinnable(r, l)];
+            pinned.extend(
+                sides
+                    .into_iter()
+                    .flatten()
+                    .filter_map(IndexTerm::as_sym)
+                    .cloned(),
+            );
         }
-        Ok(node)
-    });
+    }
     pinned
 }
 
 fn movable(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::LetStar { value, .. } => !matches!(
-            value.term,
-            GenTermKind::Call { .. } | GenTermKind::Map { .. } | GenTermKind::Scope { .. }
-        ),
+        Stmt::LetStar { value, .. } => match &value.term {
+            GenTermKind::Call { .. } | GenTermKind::Map { .. } => false,
+            GenTermKind::Scope { .. } => is_write_fragment(value),
+            _ => true,
+        },
         Stmt::Assert(constraint) => !lift_splits(constraint),
         Stmt::Asgn { .. } | Stmt::WriteChoice { .. } => true,
     }
@@ -230,14 +233,12 @@ fn push_at(stmts: Vec<Stmt>, tail: GenTerm, at: usize, budget: &mut usize) -> (V
         return (stmts, tail);
     }
 
-    let cost = term_bytes(&rebuild(
-        moved.clone(),
-        GenTerm::return_(IndexTerm::boolean(true)),
-    ));
-    if cost > *budget {
+    let probe = rebuild(moved, GenTerm::return_(IndexTerm::boolean(true)));
+    let cost = charge_copies(budget, 1, &probe);
+    let (moved, _) = stmts_of(probe);
+    let Some(cost) = cost else {
         tracing::debug!(
             selector = ?cond,
-            cost,
             budget = *budget,
             "push_pull: copying the arms' prefix would exceed the growth budget; the prefix stays above"
         );
@@ -245,8 +246,7 @@ fn push_at(stmts: Vec<Stmt>, tail: GenTerm, at: usize, budget: &mut usize) -> (V
         stmts.extend(moved);
         stmts.extend(rest);
         return (stmts, tail);
-    }
-    *budget -= cost;
+    };
     tracing::debug!(selector = ?cond, cost, remaining = *budget, "push_pull: pushed");
 
     let (kind, _) = tail.into_parts();

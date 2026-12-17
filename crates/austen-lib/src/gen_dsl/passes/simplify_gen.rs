@@ -18,7 +18,7 @@ pub fn simplify_gen(
     passes: PassProfile,
     options: PassOptions,
     effects: &ChoiceEffects,
-    observe: &mut dyn FnMut(&'static str, u32, bool),
+    observe: Option<&mut dyn FnMut(&'static str, u32, bool)>,
 ) -> GenTerm {
     let mut push_budget = MAX_PUSH_GROWTH;
     simplify_gen_with_push_budget(
@@ -42,12 +42,15 @@ pub fn simplify_gen_with_push_budget(
     options: PassOptions,
     effects: &ChoiceEffects,
     push_budget: &mut usize,
-    observe: &mut dyn FnMut(&'static str, u32, bool),
+    mut observe: Option<&mut dyn FnMut(&'static str, u32, bool)>,
 ) -> GenTerm {
     let mut current = term;
     for iteration in 0..SIMPLIFY_FUEL {
         let before = current.clone();
         let mut step = |name, t: GenTerm, f: &mut dyn FnMut(GenTerm) -> GenTerm| {
+            let Some(observe) = observe.as_deref_mut() else {
+                return f(t);
+            };
             let out = f(t.clone());
             observe(name, iteration, out != t);
             out

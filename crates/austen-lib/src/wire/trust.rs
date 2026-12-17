@@ -1,28 +1,20 @@
-use strum::{EnumIter, IntoEnumIterator};
-
 pub const TRUST_ENV: &str = "AUSTEN_TRUST";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumIter)]
-pub enum Trust {
-    #[default]
-    Checked,
-    Producer,
+stable_tokens! {
+    #[derive(Default)]
+    pub enum Trust {
+        #[default]
+        Checked => "checked",
+        Producer => "producer",
+    }
+    no serde;
 }
 
 impl Trust {
-    pub fn name(self) -> &'static str {
-        match self {
-            Trust::Checked => "checked",
-            Trust::Producer => "producer",
-        }
-    }
-
     pub fn parse(name: &str) -> Result<Trust, UnknownTrust> {
-        Self::iter()
-            .find(|t| t.name() == name)
-            .ok_or_else(|| UnknownTrust {
-                given: name.to_owned(),
-            })
+        Self::from_token(name).ok_or_else(|| UnknownTrust {
+            given: name.to_owned(),
+        })
     }
 
     pub fn from_env() -> Result<Trust, UnknownTrust> {
@@ -36,7 +28,7 @@ impl Trust {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "unknown {TRUST_ENV} `{given}`: expected one of {}",
-    Trust::iter().map(Trust::name).collect::<Vec<_>>().join(", ")
+    Trust::TOKENS.join(", ")
 )]
 pub struct UnknownTrust {
     pub given: String,

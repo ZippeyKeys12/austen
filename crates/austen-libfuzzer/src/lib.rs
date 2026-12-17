@@ -191,6 +191,7 @@ impl Fuzzer for LibFuzzer {
             transport: Transport::InProcess,
             austen_coverage: false,
             blind: false,
+            exit_fast: false,
         }
     }
 

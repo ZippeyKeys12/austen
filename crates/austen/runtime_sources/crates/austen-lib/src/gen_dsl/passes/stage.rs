@@ -1,24 +1,24 @@
-use strum::{EnumCount as _, VariantArray as _};
-
 use crate::gen_dsl::{GenDef, GenModule, GenModuleError, ScopeError, Sym, SymGen};
 
 use super::SingletonSearch;
 #[cfg(feature = "smt")]
 use super::SmtPruningPass;
+use super::framework::EraseAsgnValuesPass;
 use super::prune_call_graph::prune_call_graph;
 use super::{
     AnnotatePointeesPass, ApplyArrayMaxLengthPass, DestructArbitraryPass, DestructProductsPass,
     EachFusionPass, FlipIfsPass, ForEachGenerator, GenModulePass, GeneratorPass, HeapArgsPass,
     InlineGenPass, InlineMode, NormalizeScopesPass, PassOptions, PassProfile, PruneArgsPass,
-    PruneReturnsPass, ReifyTreePass, ReorderPass, SimplifyGenPass, SinkArgsPass,
-    SizeGeneratorsPass, SpecializeGuardedChoicesPass, SpecializeSingletonPass, TransformError,
-    UnfoldPass,
+    PruneReturnsPass, PruneUnsupportedPass, ReifyTreePass, ReorderPass, SimplifyGenPass,
+    SinkArgsPass, SizeGeneratorsPass, SpecializeGuardedChoicesPass, SpecializeSingletonPass,
+    TransformError, UnfoldPass, UnsupportedPath,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedGenModules {
     pub wire: GenModule,
     pub production: GenModule,
+    pub unsupported: Vec<UnsupportedPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -31,82 +31,50 @@ pub enum StageError {
     NotWellScoped { name: Sym, error: ScopeError },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumCount, strum::VariantArray)]
-enum Stage {
-    Convert,
-    DestructProducts,
-    PruneReturns,
-    PruneArgs,
-    ReifyTree,
-    SizeGenerators,
-    DestructArbitrary,
-    SinkArgs,
-    Unfold,
-    NormalizeScopes,
-    SimplifyGen,
-    InlineGen,
-    SimplifyPostInline,
-    EachFusion,
-    ApplyArrayMaxLength,
-    SimplifyPostFusion,
-    FlipIfs,
-    SimplifyPostFlip,
-    SpecializeGuardedChoices,
-    Reorder,
-    SpecializeSingleton,
-    SimplifyFinal,
-    SpecializePostSweep,
-    SimplifyPostSpecialize,
-    NormalizeScopesFinal,
-    AnnotatePointees,
-    HeapArgs,
-    SmtPruning,
+stable_tokens! {
+    enum Stage {
+        Convert => "convert",
+        DestructProducts => "destruct_products",
+        PruneReturns => "prune_returns",
+        PruneArgs => "prune_args",
+        ReifyTree => "reify_tree",
+        SizeGenerators => "size_generators",
+        Wire => "wire",
+        PruneUnsupported => "prune_unsupported",
+        EraseAsgnValues => "erase_asgn_values",
+        DestructArbitrary => "destruct_arbitrary",
+        SinkArgs => "sink_args",
+        Unfold => "unfold",
+        NormalizeScopes => "normalize_scopes",
+        SimplifyGen => "simplify_gen",
+        InlineGen => "inline_gen",
+        SimplifyPostInline => "simplify_post_inline",
+        EachFusion => "each_fusion",
+        ApplyArrayMaxLength => "apply_array_max_length",
+        SimplifyPostFusion => "simplify_post_fusion",
+        FlipIfs => "flip_ifs",
+        SimplifyPostFlip => "simplify_post_flip",
+        SpecializeGuardedChoices => "specialize_guarded_choices",
+        Reorder => "reorder",
+        SpecializeSingleton => "specialize_singleton",
+        SimplifyFinal => "simplify_final",
+        SpecializePostSweep => "specialize_post_sweep",
+        SimplifyPostSpecialize => "simplify_post_specialize",
+        NormalizeScopesFinal => "normalize_scopes_final",
+        AnnotatePointees => "annotate_pointees",
+        HeapArgs => "heap_args",
+        SmtPruning => "smt_pruning",
+    }
+    no serde;
 }
 
 impl Stage {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Convert => "convert",
-            Self::DestructProducts => "destruct_products",
-            Self::PruneReturns => "prune_returns",
-            Self::PruneArgs => "prune_args",
-            Self::ReifyTree => "reify_tree",
-            Self::SizeGenerators => "size_generators",
-            Self::DestructArbitrary => "destruct_arbitrary",
-            Self::SinkArgs => "sink_args",
-            Self::Unfold => "unfold",
-            Self::NormalizeScopes => "normalize_scopes",
-            Self::SimplifyGen => "simplify_gen",
-            Self::InlineGen => "inline_gen",
-            Self::SimplifyPostInline => "simplify_post_inline",
-            Self::EachFusion => "each_fusion",
-            Self::ApplyArrayMaxLength => "apply_array_max_length",
-            Self::SimplifyPostFusion => "simplify_post_fusion",
-            Self::FlipIfs => "flip_ifs",
-            Self::SimplifyPostFlip => "simplify_post_flip",
-            Self::SpecializeGuardedChoices => "specialize_guarded_choices",
-            Self::Reorder => "reorder",
-            Self::SpecializeSingleton => "specialize_singleton",
-            Self::SimplifyFinal => "simplify_final",
-            Self::SpecializePostSweep => "specialize_post_sweep",
-            Self::SimplifyPostSpecialize => "simplify_post_specialize",
-            Self::NormalizeScopesFinal => "normalize_scopes_final",
-            Self::AnnotatePointees => "annotate_pointees",
-            Self::HeapArgs => "heap_args",
-            Self::SmtPruning => "smt_pruning",
-        }
+    const fn carries_push_budget(self) -> bool {
+        matches!(self, Self::SimplifyPostFlip)
     }
 }
 
-pub const OBSERVED_STAGES: [&str; Stage::COUNT] = {
-    let mut names = [""; Stage::COUNT];
-    let mut i = 0;
-    while i < Stage::VARIANTS.len() {
-        names[i] = Stage::VARIANTS[i].as_str();
-        i += 1;
-    }
-    names
-};
+pub const OBSERVED_STAGES: [&str; Stage::COUNT] = Stage::TOKENS;
 
 fn observe(
     observer: &mut dyn FnMut(&'static str, &Sym, &GenDef),
@@ -114,7 +82,7 @@ fn observe(
     module: &GenModule,
 ) {
     for (name, def) in &module.defs {
-        observer(stage.as_str(), name, def);
+        observer(stage.token(), name, def);
     }
 }
 
@@ -166,6 +134,26 @@ fn apply_pruned_if<P: GenModulePass>(
     }
 }
 
+fn sweep_if(
+    module: GenModule,
+    enabled: bool,
+    stage: Stage,
+    profile: PassProfile,
+    options: PassOptions,
+    syms: &mut SymGen,
+    observer: &mut dyn FnMut(&'static str, &Sym, &GenDef),
+) -> Result<GenModule, StageError> {
+    let pass = SimplifyGenPass {
+        passes: profile,
+        options,
+        stage: stage.token(),
+        push: stage.carries_push_budget(),
+    };
+    let module = apply_pruned_if(module, enabled, pass, syms)?;
+    observe(observer, stage, &module);
+    Ok(module)
+}
+
 fn apply_each<P: GeneratorPass>(
     module: GenModule,
     mut pass: ForEachGenerator<P>,
@@ -174,7 +162,7 @@ fn apply_each<P: GeneratorPass>(
     observer: &mut dyn FnMut(&'static str, &Sym, &GenDef),
 ) -> Result<GenModule, StageError> {
     Ok(pass.transform_observed(module, syms, &mut |name, def| {
-        observer(stage.as_str(), name, def);
+        observer(stage.token(), name, def);
     })?)
 }
 
@@ -226,7 +214,7 @@ pub fn stage_module(
     observe(observer, Stage::Convert, &module);
 
     tracing::debug!(
-        pass = Stage::DestructProducts.as_str(),
+        pass = Stage::DestructProducts.token(),
         enabled = options.experimental_product_arg_destruction,
         "stage 1"
     );
@@ -239,7 +227,7 @@ pub fn stage_module(
     observe(observer, Stage::DestructProducts, &module);
 
     tracing::debug!(
-        pass = Stage::PruneReturns.as_str(),
+        pass = Stage::PruneReturns.token(),
         enabled = options.experimental_return_pruning,
         "stage 1"
     );
@@ -252,7 +240,7 @@ pub fn stage_module(
     observe(observer, Stage::PruneReturns, &module);
 
     tracing::debug!(
-        pass = Stage::PruneArgs.as_str(),
+        pass = Stage::PruneArgs.token(),
         enabled = options.experimental_arg_pruning,
         "stage 1"
     );
@@ -264,7 +252,7 @@ pub fn stage_module(
     )?;
     observe(observer, Stage::PruneArgs, &module);
 
-    tracing::debug!(pass = Stage::ReifyTree.as_str(), "choice-tree boundary");
+    tracing::debug!(pass = Stage::ReifyTree.token(), "choice-tree boundary");
     module = apply_each(
         module,
         ForEachGenerator(ReifyTreePass),
@@ -273,15 +261,38 @@ pub fn stage_module(
         observer,
     )?;
 
-    tracing::debug!(pass = Stage::SizeGenerators.as_str(), "stage 5");
+    tracing::debug!(pass = Stage::SizeGenerators.token(), "stage 5");
     module = apply(module, SizeGeneratorsPass, &mut syms)?;
     observe(observer, Stage::SizeGenerators, &module);
 
     module.validate()?;
     let wire = module;
+    observe(observer, Stage::Wire, &wire);
     let mut production = wire.clone();
 
-    tracing::debug!(pass = Stage::DestructArbitrary.as_str(), "stage 1");
+    tracing::debug!(pass = Stage::PruneUnsupported.token(), "production");
+    let mut prune_unsupported = PruneUnsupportedPass::default();
+    production = apply_pruned(production, &mut prune_unsupported, &mut syms)?;
+    observe(observer, Stage::PruneUnsupported, &production);
+    let unsupported: Vec<UnsupportedPath> = prune_unsupported
+        .found
+        .into_iter()
+        .filter(|path| production.generator(path.generator()).is_some())
+        .collect();
+    for path in &unsupported {
+        tracing::debug!(?path, "unsupported path");
+    }
+
+    tracing::debug!(pass = Stage::EraseAsgnValues.token(), "production");
+    production = apply_each(
+        production,
+        ForEachGenerator(EraseAsgnValuesPass),
+        &mut syms,
+        Stage::EraseAsgnValues,
+        observer,
+    )?;
+
+    tracing::debug!(pass = Stage::DestructArbitrary.token(), "stage 1");
     production = apply_each(
         production,
         ForEachGenerator(DestructArbitraryPass),
@@ -291,7 +302,7 @@ pub fn stage_module(
     )?;
 
     tracing::debug!(
-        pass = Stage::SinkArgs.as_str(),
+        pass = Stage::SinkArgs.token(),
         enabled = options.sink_args,
         "production"
     );
@@ -299,7 +310,7 @@ pub fn stage_module(
     observe(observer, Stage::SinkArgs, &production);
 
     tracing::debug!(
-        pass = Stage::Unfold.as_str(),
+        pass = Stage::Unfold.token(),
         max = options.max_unfolds,
         enabled = options.max_unfolds.is_some(),
         "stage 1"
@@ -317,181 +328,7 @@ pub fn stage_module(
     production = apply(production, NormalizeScopesPass, &mut syms)?;
     observe(observer, Stage::NormalizeScopes, &production);
 
-    production = apply_pruned(
-        production,
-        SimplifyGenPass {
-            passes: profile,
-            options,
-            stage: Stage::SimplifyGen.as_str(),
-            push: false,
-        },
-        &mut syms,
-    )?;
-    observe(observer, Stage::SimplifyGen, &production);
-
-    tracing::debug!(
-        pass = Stage::InlineGen.as_str(),
-        mode = ?options.inline,
-        enabled = options.inline != InlineMode::Nothing,
-        "stage 2"
-    );
-    production = apply_if(
-        production,
-        options.inline != InlineMode::Nothing,
-        InlineGenPass {
-            mode: options.inline,
-        },
-        &mut syms,
-    )?;
-    observe(observer, Stage::InlineGen, &production);
-
-    production = apply_pruned_if(
-        production,
-        options.inline != InlineMode::Nothing,
-        SimplifyGenPass {
-            passes: profile,
-            options,
-            stage: Stage::SimplifyPostInline.as_str(),
-            push: false,
-        },
-        &mut syms,
-    )?;
-    observe(observer, Stage::SimplifyPostInline, &production);
-
-    tracing::debug!(
-        pass = Stage::EachFusion.as_str(),
-        elected = profile.each_fusion,
-        "stage 2"
-    );
-    production = apply_each_if(
-        production,
-        profile.each_fusion,
-        ForEachGenerator(EachFusionPass),
-        &mut syms,
-        Stage::EachFusion,
-        observer,
-    )?;
-
-    tracing::debug!(
-        pass = Stage::ApplyArrayMaxLength.as_str(),
-        max = options.max_array_length,
-        elected = profile.apply_array_max_length,
-        "stage 2"
-    );
-    production = apply_each_if(
-        production,
-        profile.apply_array_max_length,
-        ForEachGenerator(ApplyArrayMaxLengthPass {
-            max_array_length: options.max_array_length,
-        }),
-        &mut syms,
-        Stage::ApplyArrayMaxLength,
-        observer,
-    )?;
-
-    production = apply_pruned(
-        production,
-        SimplifyGenPass {
-            passes: profile,
-            options,
-            stage: Stage::SimplifyPostFusion.as_str(),
-            push: false,
-        },
-        &mut syms,
-    )?;
-    observe(observer, Stage::SimplifyPostFusion, &production);
-
-    tracing::debug!(pass = Stage::FlipIfs.as_str(), "stage 2");
-    production = apply_each(
-        production,
-        ForEachGenerator(FlipIfsPass),
-        &mut syms,
-        Stage::FlipIfs,
-        observer,
-    )?;
-
-    production = apply_pruned(
-        production,
-        SimplifyGenPass {
-            passes: profile,
-            options,
-            stage: Stage::SimplifyPostFlip.as_str(),
-            push: true,
-        },
-        &mut syms,
-    )?;
-    observe(observer, Stage::SimplifyPostFlip, &production);
-
-    let guarded = profile.specialize_guarded_choices && options.specialize_guarded_choices;
-    tracing::debug!(
-        pass = Stage::SpecializeGuardedChoices.as_str(),
-        elected = profile.specialize_guarded_choices,
-        enabled = options.specialize_guarded_choices,
-        "stage 2"
-    );
-    production = apply_each_if(
-        production,
-        guarded,
-        ForEachGenerator(SpecializeGuardedChoicesPass),
-        &mut syms,
-        Stage::SpecializeGuardedChoices,
-        observer,
-    )?;
-
-    tracing::debug!(pass = Stage::Reorder.as_str(), "stage 2");
-    production = apply_each(
-        production,
-        ForEachGenerator(ReorderPass),
-        &mut syms,
-        Stage::Reorder,
-        observer,
-    )?;
-
-    tracing::debug!(pass = Stage::SpecializeSingleton.as_str(), "stage 2");
-    production = apply_each(
-        production,
-        ForEachGenerator(SpecializeSingletonPass {
-            search: SingletonSearch::StopAtLet,
-        }),
-        &mut syms,
-        Stage::SpecializeSingleton,
-        observer,
-    )?;
-
-    production = apply_pruned(
-        production,
-        SimplifyGenPass {
-            passes: profile,
-            options,
-            stage: Stage::SimplifyFinal.as_str(),
-            push: false,
-        },
-        &mut syms,
-    )?;
-    observe(observer, Stage::SimplifyFinal, &production);
-
-    tracing::debug!(pass = Stage::SpecializePostSweep.as_str(), "stage 2");
-    production = apply_each(
-        production,
-        ForEachGenerator(SpecializeSingletonPass {
-            search: SingletonSearch::StopAtLet,
-        }),
-        &mut syms,
-        Stage::SpecializePostSweep,
-        observer,
-    )?;
-
-    production = apply_pruned(
-        production,
-        SimplifyGenPass {
-            passes: profile,
-            options,
-            stage: Stage::SimplifyPostSpecialize.as_str(),
-            push: false,
-        },
-        &mut syms,
-    )?;
-    observe(observer, Stage::SimplifyPostSpecialize, &production);
+    production = optimize(production, profile, options, &mut syms, observer)?;
 
     production = apply(production, NormalizeScopesPass, &mut syms)?;
     observe(observer, Stage::NormalizeScopesFinal, &production);
@@ -499,12 +336,12 @@ pub fn stage_module(
     production = apply(production, AnnotatePointeesPass, &mut syms)?;
     observe(observer, Stage::AnnotatePointees, &production);
 
-    tracing::debug!(pass = Stage::HeapArgs.as_str(), "production");
+    tracing::debug!(pass = Stage::HeapArgs.token(), "production");
     production = apply(production, HeapArgsPass, &mut syms)?;
     observe(observer, Stage::HeapArgs, &production);
 
     tracing::debug!(
-        pass = Stage::SmtPruning.as_str(),
+        pass = Stage::SmtPruning.token(),
         enabled = options.smt_pruning,
         "stage 4"
     );
@@ -543,5 +380,184 @@ pub fn stage_module(
     }
     production.validate()?;
 
-    Ok(StagedGenModules { wire, production })
+    Ok(StagedGenModules {
+        wire,
+        production,
+        unsupported,
+    })
+}
+
+fn optimize(
+    mut module: GenModule,
+    profile: PassProfile,
+    options: PassOptions,
+    syms: &mut SymGen,
+    observer: &mut dyn FnMut(&'static str, &Sym, &GenDef),
+) -> Result<GenModule, StageError> {
+    let inline = options.inline != InlineMode::Nothing;
+
+    module = sweep_if(
+        module,
+        true,
+        Stage::SimplifyGen,
+        profile,
+        options,
+        syms,
+        observer,
+    )?;
+
+    tracing::debug!(
+        pass = Stage::InlineGen.token(),
+        mode = ?options.inline,
+        enabled = inline,
+        "stage 2"
+    );
+    module = apply_if(
+        module,
+        inline,
+        InlineGenPass {
+            mode: options.inline,
+        },
+        syms,
+    )?;
+    observe(observer, Stage::InlineGen, &module);
+
+    module = sweep_if(
+        module,
+        inline,
+        Stage::SimplifyPostInline,
+        profile,
+        options,
+        syms,
+        observer,
+    )?;
+
+    tracing::debug!(
+        pass = Stage::EachFusion.token(),
+        elected = profile.each_fusion,
+        "stage 2"
+    );
+    module = apply_each_if(
+        module,
+        profile.each_fusion,
+        ForEachGenerator(EachFusionPass),
+        syms,
+        Stage::EachFusion,
+        observer,
+    )?;
+
+    tracing::debug!(
+        pass = Stage::ApplyArrayMaxLength.token(),
+        max = options.max_array_length,
+        elected = profile.apply_array_max_length,
+        "stage 2"
+    );
+    module = apply_each_if(
+        module,
+        profile.apply_array_max_length,
+        ForEachGenerator(ApplyArrayMaxLengthPass {
+            max_array_length: options.max_array_length,
+        }),
+        syms,
+        Stage::ApplyArrayMaxLength,
+        observer,
+    )?;
+
+    module = sweep_if(
+        module,
+        true,
+        Stage::SimplifyPostFusion,
+        profile,
+        options,
+        syms,
+        observer,
+    )?;
+
+    tracing::debug!(pass = Stage::FlipIfs.token(), "stage 2");
+    module = apply_each(
+        module,
+        ForEachGenerator(FlipIfsPass),
+        syms,
+        Stage::FlipIfs,
+        observer,
+    )?;
+
+    module = sweep_if(
+        module,
+        true,
+        Stage::SimplifyPostFlip,
+        profile,
+        options,
+        syms,
+        observer,
+    )?;
+
+    let guarded = profile.specialize_guarded_choices && options.specialize_guarded_choices;
+    tracing::debug!(
+        pass = Stage::SpecializeGuardedChoices.token(),
+        elected = profile.specialize_guarded_choices,
+        enabled = options.specialize_guarded_choices,
+        "stage 2"
+    );
+    module = apply_each_if(
+        module,
+        guarded,
+        ForEachGenerator(SpecializeGuardedChoicesPass),
+        syms,
+        Stage::SpecializeGuardedChoices,
+        observer,
+    )?;
+
+    tracing::debug!(pass = Stage::Reorder.token(), "stage 2");
+    module = apply_each(
+        module,
+        ForEachGenerator(ReorderPass),
+        syms,
+        Stage::Reorder,
+        observer,
+    )?;
+
+    tracing::debug!(pass = Stage::SpecializeSingleton.token(), "stage 2");
+    module = apply_each(
+        module,
+        ForEachGenerator(SpecializeSingletonPass {
+            search: SingletonSearch::StopAtLet,
+        }),
+        syms,
+        Stage::SpecializeSingleton,
+        observer,
+    )?;
+
+    module = sweep_if(
+        module,
+        true,
+        Stage::SimplifyFinal,
+        profile,
+        options,
+        syms,
+        observer,
+    )?;
+
+    tracing::debug!(pass = Stage::SpecializePostSweep.token(), "stage 2");
+    module = apply_each(
+        module,
+        ForEachGenerator(SpecializeSingletonPass {
+            search: SingletonSearch::StopAtLet,
+        }),
+        syms,
+        Stage::SpecializePostSweep,
+        observer,
+    )?;
+
+    module = sweep_if(
+        module,
+        true,
+        Stage::SimplifyPostSpecialize,
+        profile,
+        options,
+        syms,
+        observer,
+    )?;
+
+    Ok(module)
 }

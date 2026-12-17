@@ -17,13 +17,12 @@ use austen_lib::gen_dsl::{
 use austen_lib::spec::{FunctionSpec, Post, SpecModule};
 use austen_lib::wire::{
     ALLOW_UNSTABLE_ADDRESSES_ENV, ByteUse, CONSTRAINT_FALSE_KIND, COVER_ENV, CoverPage,
-    DEBUG_CHILD_ENV, DEFAULT_HEAP_BYTES, EXTERNAL_INPUT_BYTES, EdgeSet, GENERATOR_ENV,
-    HEAP_BASE_ENV, HEAP_BYTES_ENV, HF_AUTO_ENV, HF_PERSISTENT_ENV, HF_STDIN_FALLBACK_ENV,
-    HarnessFunction, HarnessModule, HeapBase, INCOMING_ENV, IncomingGlobal, IncomingInfo, Mode,
-    ORACLE_STATUS_ENV, OracleStatusAccess, OracleStatusMap, POINTER_READING, PreStatus, TALLY_ENV,
-    TALLY_MAGIC, TallyAccess, TallyMap, Trust, ValidationFailure, ValidationObservation,
-    ValidationParse, ValidationPrecondition, decode_validation_frames, parse_function_selector,
-    parse_size_selector,
+    DEBUG_CHILD_ENV, EXTERNAL_INPUT_BYTES, EdgeSet, GENERATOR_ENV, HEAP_BASE_ENV, HEAP_BYTES_ENV,
+    HF_AUTO_ENV, HF_PERSISTENT_ENV, HF_STDIN_FALLBACK_ENV, HarnessFunction, HarnessModule,
+    HeapBase, INCOMING_ENV, IncomingGlobal, IncomingInfo, Mode, ORACLE_STATUS_ENV,
+    OracleStatusAccess, OracleStatusMap, POINTER_READING, PreStatus, TALLY_ENV, TALLY_MAGIC,
+    TallyAccess, TallyMap, Trust, ValidationFailure, ValidationObservation, ValidationParse,
+    ValidationPrecondition, decode_validation_frames, parse_function_selector, parse_size_selector,
     tally::{SLOT_DISPATCHED, SLOT_MAGIC, SLOT_POST_FAILED, SLOT_SEEN, SLOT_SELECTED},
     with_source, with_source_accounted,
 };
@@ -33,10 +32,11 @@ use libafl_targets::MaybePersistentForkserverParent;
 use libafl_targets::{
     __afl_map_size, EDGES_MAP_ALLOCATED_SIZE, EDGES_MAP_PTR, ForkserverState, INPUT_LENGTH_PTR,
     INPUT_PTR, MAX_EDGES_FOUND, SHM_FUZZING, map_input_shared_memory, map_shared_memory,
-    sanitizer_cov_pc_table, start_forkserver,
+    start_forkserver,
 };
 
 pub mod oracle;
+mod sancov;
 
 #[cfg(target_os = "linux")]
 mod persistent;
@@ -1797,11 +1797,7 @@ fn map_heap(hint: u64, size: u64) -> *mut libc::c_void {
 }
 
 fn setup_heap() -> Region {
-    let size = std::env::var(HEAP_BYTES_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_HEAP_BYTES);
+    let size = austen_lib::wire::heap_bytes(std::env::var(HEAP_BYTES_ENV).ok().as_deref());
     let placement = HeapBase::from_env().unwrap_or_else(|e| {
         eprintln!("austen-harness: {e}");
         std::process::exit(2);
@@ -2004,6 +2000,11 @@ fn parse_validation_failure(error: &ReconstructError) -> ValidationFailure {
             austen_lib::gen_dsl::DefaultError::UnsupportedBaseType { bt } => {
                 failure("unsupported-default-type").field("base_type", format!("{bt:?}"))
             }
+            austen_lib::gen_dsl::DefaultError::IntegerTooLarge { bytes, limit } => {
+                failure("integer-default-resource-limit")
+                    .field("bytes", *bytes)
+                    .field("limit", *limit)
+            }
             austen_lib::gen_dsl::DefaultError::UnrepresentableWidth { bits } => {
                 failure("default-width-out-of-range").field("bits", u64::from(*bits))
             }
@@ -2131,6 +2132,9 @@ fn pre_validation_failure(failure: &PreFailure) -> ValidationFailure {
         PreFailure::OverlappingTake { step } => {
             detail("overlapping-take").field("step", *step as u64)
         }
+        PreFailure::InvalidBoolRepresentation { step } => {
+            detail("invalid-bool-representation").field("step", *step as u64)
+        }
         PreFailure::ResourceValueMismatch { step, symbol } => detail("resource-value-mismatch")
             .field("step", *step as u64)
             .field("symbol", format!("{symbol:?}")),
@@ -2150,7 +2154,7 @@ fn validate_candidate(
         function_id: None,
         function: None,
         test_case_size: None,
-        trust: Trust::Checked.name().into(),
+        trust: Trust::Checked.token().into(),
         pointers: POINTER_READING.into(),
         byte_use: ByteUse::default(),
         parse: ValidationParse::NoFunction,
@@ -2291,12 +2295,6 @@ fn refuse_cover(mode: Mode) -> ! {
     std::process::exit(2);
 }
 
-fn pc_table_entries() -> Option<u64> {
-    const PER_ENTRY: usize = size_of::<libafl_targets::PcTableEntry>() / size_of::<usize>();
-    let words: usize = sanitizer_cov_pc_table().map(<[_]>::len).sum();
-    (words > 0).then_some((words / PER_ENTRY) as u64)
-}
-
 fn publish_cover(setup: &Setup) {
     let Some(path) = setup.cover_out.as_deref() else {
         return;
@@ -2305,7 +2303,7 @@ fn publish_cover(setup: &Setup) {
     let page = CoverPage {
         map_bytes: EDGES_MAP_ALLOCATED_SIZE as u64,
         registered: unsafe { MAX_EDGES_FOUND } as u64,
-        sites: pc_table_entries(),
+        sites: sancov::pc_table_sites(),
         edges: EdgeSet::from_map(map),
     };
     if publish_atomically(path, &page.to_bytes()).is_err() {

@@ -19,6 +19,6 @@ pub use solver::{Proof, Prover, SolveStatus, SolverConfig};
 pub use sorts::{Program, Sorts};
 pub use translate::{
     CHECKED_TRANSLATOR_REVISION, CheckedExpr, EXP_EXPANSION_LIMIT, Env, MAX_CHECKED_EXPANSION,
-    MAX_EACHI_EXPANSION, MAX_TERM_DEPTH, SmtExpr, Translator,
+    MAX_EACHI_EXPANSION, MAX_TERM_DEPTH, RootApplications, SmtExpr, Translator,
 };
 pub use z3::full_version as runtime_version;

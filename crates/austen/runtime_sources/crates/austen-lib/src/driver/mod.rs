@@ -25,11 +25,13 @@ use crate::shrink::{AnyShrinker, SuiteTool, SuiteToolHandle};
 use crate::spec::{ConvertError, Post};
 use crate::{Budget, external::ToolOutput, instrumentation::Instrumentation};
 
+use crate::gen_dsl::passes::UnsupportedPath;
 use crate::gen_dsl::{DslFormatter, Entropy, GenDef, GenModule, recording};
 pub use crate::gen_dsl::{
     choice::translate::MAX_MAP_ITERATIONS,
     passes::{InlineMode, PassOptions, PassProfile},
 };
+use crate::observe::Warning;
 use crate::{
     CampaignConfig, CampaignError, CampaignFunction, CampaignReport, Corpus, Crashes,
     FunctionSelectorKind, Journal, LoopStats, Measured, ProductionModules, ProtectedPath,
@@ -63,6 +65,7 @@ pub struct RunConfig {
     pub size_selector: SizeSelectorKind,
     pub max_test_case_size: TestCaseSize,
     pub duration_secs: Option<u64>,
+    pub function_duration_secs: Option<NonZeroU64>,
     pub corpus_snapshot_interval: Option<Duration>,
     pub build_only: bool,
     pub exit_fast: bool,
@@ -123,6 +126,7 @@ impl RunConfig {
             size_selector: SizeSelectorKind::default(),
             max_test_case_size: DEFAULT_MAX_GENERATOR_SIZE,
             duration_secs: None,
+            function_duration_secs: None,
             corpus_snapshot_interval: None,
             build_only: false,
             exit_fast: false,
@@ -168,6 +172,7 @@ pub struct StageOutcome {
 
 pub struct Report {
     pub function: Option<String>,
+    pub unsupported: Vec<UnsupportedPath>,
     pub entropy: Option<EntropySource>,
     pub budget: Option<Budget>,
     pub campaign: CampaignReport,
@@ -269,6 +274,8 @@ pub enum DriverError {
     NoFunctions { path: PathBuf },
     #[error("the specification in {path} has no function named {function}")]
     NoSuchFunction { path: PathBuf, function: String },
+    #[error("invalid function selection {selection:?}: entry {position} is empty")]
+    InvalidFunctionSelection { selection: String, position: usize },
     #[error("the specification in {path} declares function {name} more than once")]
     DuplicateFunction { path: PathBuf, name: String },
     #[error(
@@ -319,6 +326,11 @@ pub enum DriverError {
     HarnessOracleCapability { path: PathBuf, message: String },
     #[error("{0}")]
     Campaign(#[from] CampaignError),
+    #[error("{source}")]
+    WithUnsupported {
+        source: Box<DriverError>,
+        unsupported: Vec<UnsupportedPath>,
+    },
     #[error("stage {index} ({engine}) failed: {source}")]
     StageFailed {
         index: usize,
@@ -328,6 +340,18 @@ pub enum DriverError {
         stages: Vec<StageOutcome>,
         merged: Option<Box<CampaignReport>>,
     },
+}
+
+impl DriverError {
+    pub fn split_unsupported(&self) -> (&DriverError, &[UnsupportedPath]) {
+        match self {
+            DriverError::WithUnsupported {
+                source,
+                unsupported,
+            } => (source, unsupported),
+            error => (error, &[]),
+        }
+    }
 }
 
 impl From<GeneratorSourceError> for DriverError {
@@ -342,6 +366,13 @@ impl From<GeneratorSourceError> for DriverError {
             GeneratorSourceError::UnknownFunction { path, function } => {
                 Self::NoSuchFunction { path, function }
             }
+            GeneratorSourceError::InvalidFunctionSelection {
+                selection,
+                position,
+            } => Self::InvalidFunctionSelection {
+                selection,
+                position,
+            },
             error => Self::GeneratorSource(error),
         }
     }
@@ -392,9 +423,48 @@ pub struct StagedGenerator {
     pub wire_module: GenModule,
     pub production_modules: ProductionModules,
     pub generator_path: PathBuf,
+    pub unsupported: Vec<UnsupportedPath>,
+}
+
+pub fn unsupported_warning(path: &UnsupportedPath) -> Warning {
+    let name = Sym::source_name;
+    match path {
+        UnsupportedPath::Branch {
+            generator,
+            condition,
+            when,
+            blocker,
+        } => Warning::UnsupportedBranchPruned {
+            generator: name(generator),
+            condition: DslFormatter::with_width(usize::MAX)
+                .render_index(condition)
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" "),
+            when: *when,
+            blocked_in: name(&blocker.generator),
+            site: blocker.site.token(),
+            unsupported: blocker.reason.token(),
+            detail: blocker.reason.to_string(),
+            error: blocker.reason.is_error(),
+        },
+        UnsupportedPath::Generator { generator, blocker } => Warning::UnsupportedGenerator {
+            function: name(generator),
+            blocked_in: name(&blocker.generator),
+            site: blocker.site.token(),
+            unsupported: blocker.reason.token(),
+            detail: blocker.reason.to_string(),
+            error: blocker.reason.is_error(),
+        },
+    }
 }
 
 impl StagedGenerator {
+    pub fn unsupported_warnings(&self) -> Vec<Warning> {
+        self.unsupported.iter().map(unsupported_warning).collect()
+    }
+
     pub fn function(&self) -> Option<&str> {
         match self.functions.as_slice() {
             [only] => Some(&only.name),
@@ -426,6 +496,10 @@ fn convert_error(path: &Path, selected: Option<&str>, e: ConvertError) -> Driver
         ConvertError::MalformedFunctionTable { error } => DriverError::MalformedFunctionTable {
             function,
             source: error,
+        },
+        ConvertError::BoolBindingType { .. } => DriverError::Convert {
+            function,
+            message: e.to_string(),
         },
         ConvertError::UnsupportedParam(_)
         | ConvertError::DuplicateGlobalAddress { .. }
@@ -466,9 +540,13 @@ pub fn stage_generator(
         path: spec.to_path_buf(),
         source,
     })?;
-    stage_generator_text(
+    let module = SpecModule::from_json(&text).map_err(|e| DriverError::ParseSpec {
+        path: spec.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    stage_generator_module(
         spec,
-        &text,
+        &module,
         function,
         work,
         dsl_log_dir,
@@ -477,9 +555,9 @@ pub fn stage_generator(
     )
 }
 
-fn stage_generator_text(
+fn stage_generator_module(
     spec: &Path,
-    text: &str,
+    module: &SpecModule,
     function: Option<&str>,
     work: &Path,
     dsl_log_dir: Option<&Path>,
@@ -490,25 +568,14 @@ fn stage_generator_text(
         !profiles.is_empty(),
         "stage_generator needs at least one pass profile to stage under"
     );
-    let module = SpecModule::from_json(text).map_err(|e| DriverError::ParseSpec {
-        path: spec.to_path_buf(),
-        message: e.to_string(),
-    })?;
-    crate::spec::validate_function_table(&module)
+    crate::spec::validate_function_table(module)
         .map_err(|error| convert_error(spec, function, error))?;
-    let selected_target_id = function
-        .map(|want| {
-            module
-                .functions
-                .iter()
-                .position(|candidate| candidate.name == want)
-                .map(|target_id| target_id as u8)
-                .ok_or_else(|| DriverError::NoSuchFunction {
-                    path: spec.to_path_buf(),
-                    function: want.to_string(),
-                })
-        })
-        .transpose()?;
+    let selected_target_ids = module
+        .selected_function_ids(function)
+        .map_err(|error| DriverError::from(GeneratorSourceError::selection(spec, error)))?
+        .into_iter()
+        .map(|id| id as u8)
+        .collect::<Vec<_>>();
     let mut first: Option<(
         GenModule,
         Vec<StagedFunction>,
@@ -516,11 +583,12 @@ fn stage_generator_text(
         &str,
     )> = None;
     let mut production_modules = ProductionModules::default();
+    let mut unsupported = None;
     for (profile, label) in profiles {
         let mut snapshots: BTreeMap<&'static str, Vec<GenDef>> = BTreeMap::new();
         let staged_conversion = crate::spec::transform_staged_observed_with_options(
             module.clone(),
-            selected_target_id,
+            function.map(|_| selected_target_ids.as_slice()),
             *profile,
             pass_options,
             &mut |stage, _, def| {
@@ -563,6 +631,7 @@ fn stage_generator_text(
                 }
             }
         }
+        unsupported.get_or_insert(conversion.unsupported);
         production_modules.insert(*profile, Arc::new(conversion.production));
     }
     let (wire_module, functions, oracle_spec, _) = first.expect("at least one profile was staged");
@@ -599,6 +668,7 @@ fn stage_generator_text(
         wire_module,
         production_modules,
         generator_path,
+        unsupported: unsupported.unwrap_or_default(),
     })
 }
 
@@ -656,6 +726,19 @@ pub fn uses_tree_generators(schedule: &Schedule) -> bool {
     schedule.descriptor().producer_options
 }
 
+pub fn campaign_budget(
+    schedule: &Schedule,
+    build_only: bool,
+    replay: bool,
+    duration_secs: Option<u64>,
+    per_function: Option<(NonZeroU64, std::num::NonZeroUsize)>,
+) -> Budget {
+    match per_function {
+        Some((seconds, functions)) => Budget::FunctionSeconds { seconds, functions },
+        None => schedule::total_budget(schedule, build_only, replay, duration_secs),
+    }
+}
+
 pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
     let selected = cfg.schedule.as_ref();
     if cfg.input.is_none() && selected.is_none() {
@@ -663,25 +746,44 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
             "generation requires an engine".into(),
         ));
     }
+    let live = !(cfg.build_only || cfg.input.is_some() || cfg.replay.is_some());
     let single_austen = selected.is_some_and(|schedule| {
         schedule.is_single() && schedule.descriptor().loop_owner == crate::LoopOwner::Austen
     });
-    if cfg.exit_fast
-        && (cfg.build_only || cfg.input.is_some() || cfg.replay.is_some() || !single_austen)
+    let exit_fast = selected.is_some_and(|schedule| schedule.descriptor().exit_fast);
+    let single_tree = selected.is_some_and(|schedule| {
+        schedule.is_single()
+            && schedule.descriptor().function_selection == crate::FunctionSelectionOwner::Austen
+    });
+    let tree_production = cfg.input.is_none() && selected.is_some_and(uses_tree_generators);
+    if cfg.exit_fast && !(live && exit_fast) {
+        return Err(DriverError::BadInput(
+            "--exit-fast requires a single-stage live campaign whose loop can stop after a finding"
+                .into(),
+        ));
+    }
+    if cfg.function_duration_secs.is_some()
+        && !(live
+            && single_tree
+            && cfg.duration_secs.is_none()
+            && cfg.function_selector == FunctionSelectorKind::default()
+            && selected.is_some_and(|schedule| {
+                schedule.stages()[0].budget == crate::StageBudget::Unstated
+            }))
     {
         return Err(DriverError::BadInput(
-            "--exit-fast requires a single-stage Austen-driven live campaign".into(),
+            "--function-duration requires a single-stage tree-engine live campaign without another duration or function selector"
+                .into(),
         ));
     }
     if cfg.strict_duration
-        && (cfg.build_only
-            || cfg.input.is_some()
-            || cfg.replay.is_some()
-            || !single_austen
-            || !selected.is_some_and(|schedule| matches!(
-                schedule::total_budget(schedule, cfg.build_only, cfg.replay.is_some(), cfg.duration_secs),
-                Budget::Seconds(seconds) if seconds > 0
-            )))
+        && !(live
+            && single_austen
+            && (cfg.function_duration_secs.is_some()
+                || selected.is_some_and(|schedule| matches!(
+                    schedule::total_budget(schedule, cfg.build_only, cfg.replay.is_some(), cfg.duration_secs),
+                    Budget::Seconds(seconds) if seconds > 0
+                ))))
     {
         return Err(DriverError::BadInput(
             "--strict-duration requires a single-stage Austen-driven live campaign with an explicit nonzero duration"
@@ -710,14 +812,17 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
             ));
         }
     }
-    let custom_generators = if cfg.input.is_none()
-        && selected.is_some_and(uses_tree_generators)
-        && !cfg.ignore_custom_generators
-    {
+    if let Some(sources) = &cfg.custom_generators {
+        sources.validate_context(&cfg.spec, cfg.function.as_deref())?;
+    }
+    let custom_generators = if tree_production && !cfg.ignore_custom_generators {
         Some(match &cfg.custom_generators {
             Some(sources) => {
-                sources.validate_context(&cfg.spec, cfg.function.as_deref())?;
-                Cow::Borrowed(sources)
+                if sources.custom_generators_loaded() {
+                    Cow::Borrowed(sources)
+                } else {
+                    Cow::Owned(sources.clone().load_custom_generators()?)
+                }
             }
             None => Cow::Owned(LoadedGeneratorSources::load(
                 &cfg.spec,
@@ -729,18 +834,28 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
     };
     let mut staged = {
         let _phase = cfg.reporter.phase(Phase::Convert);
-        let text = match &custom_generators {
-            Some(sources) => Cow::Borrowed(sources.spec_text()),
-            None => Cow::Owned(std::fs::read_to_string(&cfg.spec).map_err(|source| {
-                DriverError::Read {
-                    path: cfg.spec.clone(),
-                    source,
-                }
-            })?),
+        let sources = custom_generators
+            .as_deref()
+            .or(cfg.custom_generators.as_ref());
+        let module = match sources {
+            Some(sources) => Cow::Borrowed(sources.spec()),
+            None => {
+                let text =
+                    std::fs::read_to_string(&cfg.spec).map_err(|source| DriverError::Read {
+                        path: cfg.spec.clone(),
+                        source,
+                    })?;
+                Cow::Owned(SpecModule::from_json(&text).map_err(|error| {
+                    DriverError::ParseSpec {
+                        path: cfg.spec.clone(),
+                        message: error.to_string(),
+                    }
+                })?)
+            }
         };
-        stage_generator_text(
+        stage_generator_module(
             &cfg.spec,
-            &text,
+            &module,
             if cfg.input.is_none() {
                 cfg.function.as_deref()
             } else {
@@ -757,11 +872,45 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
     };
     if let Some(sources) = &custom_generators {
         sources.attach(&mut staged.production_modules);
-        for (_, producer) in staged.production_modules.custom_iter() {
-            producer
-                .validate(&staged.wire_module)
-                .map_err(CampaignError::from)?;
+    }
+    if tree_production {
+        staged.unsupported.retain(|path| {
+            path.blocked_generator().is_none_or(|generator| {
+                !staged.functions.iter().any(|f| {
+                    f.generator == *generator
+                        && staged.production_modules.custom_for(f.target_id).is_some()
+                })
+            })
+        });
+        for warning in staged.unsupported_warnings() {
+            cfg.reporter.emit(|| RunEvent::Warning(warning));
         }
+    } else {
+        staged.unsupported.clear();
+    }
+
+    match run_staged(cfg, &mut staged, custom_generators.as_deref()) {
+        Ok(report) => Ok(Report {
+            unsupported: staged.unsupported,
+            ..report
+        }),
+        Err(source) if !staged.unsupported.is_empty() => Err(DriverError::WithUnsupported {
+            source: Box::new(source),
+            unsupported: staged.unsupported,
+        }),
+        Err(source) => Err(source),
+    }
+}
+
+fn run_staged(
+    cfg: &RunConfig,
+    staged: &mut StagedGenerator,
+    custom_generators: Option<&LoadedGeneratorSources>,
+) -> Result<Report, DriverError> {
+    for (_, producer) in staged.production_modules.custom_iter() {
+        producer
+            .validate(&staged.wire_module)
+            .map_err(CampaignError::from)?;
     }
 
     if let Some(var) = crate::wire::inherited_refusal() {
@@ -773,11 +922,11 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
         let supplied_journal_offset = std::fs::metadata(cfg.journal())
             .map(|meta| meta.len())
             .unwrap_or(0);
-        let campaign = run_supplied_input(cfg, &staged)?;
+        let campaign = run_supplied_input(cfg, staged)?;
         let function = cfg
             .input
             .as_ref()
-            .and_then(|input| selected_function(&staged, input))
+            .and_then(|input| selected_function(staged, input))
             .map(|function| function.name.clone());
         let coverage = coverage_outcome(
             cfg,
@@ -789,6 +938,7 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
         );
         return Ok(Report {
             function,
+            unsupported: Vec::new(),
             entropy: None,
             budget: None,
             campaign,
@@ -799,7 +949,10 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
         });
     }
 
-    let schedule = selected.expect("generation has a selected engine");
+    let schedule = cfg
+        .schedule
+        .as_ref()
+        .expect("generation has a selected engine");
 
     let (entropy, entropy_source) = entropy(cfg)?;
 
@@ -809,11 +962,36 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
             require_harness_oracle_capability(&facts.harness)?;
         }
     }
-    let budget = schedule::total_budget(
+    let blocked: BTreeSet<_> = staged
+        .unsupported
+        .iter()
+        .filter_map(UnsupportedPath::blocked_generator)
+        .collect();
+    let tree_function_count = staged
+        .functions
+        .iter()
+        .filter(|function| !blocked.contains(&function.generator))
+        .count();
+    if !cfg.build_only && tree_function_count != staged.functions.len() {
+        staged.production_modules.recording_target_ids = staged
+            .functions
+            .iter()
+            .map(|function| function.target_id)
+            .collect();
+    }
+    let budget = campaign_budget(
         schedule,
         cfg.build_only,
         cfg.replay.is_some(),
         cfg.duration_secs,
+        cfg.function_duration_secs.map(|seconds| {
+            (
+                seconds,
+                std::num::NonZeroUsize::new(tree_function_count)
+                    .or(std::num::NonZeroUsize::new(staged.functions.len()))
+                    .expect("staging selected at least one function"),
+            )
+        }),
     );
     let corpus_snapshot_interval =
         resolve_corpus_snapshot_interval(cfg.corpus_snapshot_interval, budget);
@@ -822,16 +1000,6 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
     let selected_function = staged.function().map(str::to_owned);
     let validator: Arc<dyn crate::findings::ArtifactValidator> =
         Arc::new(checked_validator(cfg, &generator_path));
-    let functions: Vec<CampaignFunction> = staged
-        .functions
-        .iter()
-        .map(|function| CampaignFunction {
-            post_defaults: function.post_defaults.clone(),
-            target_id: function.target_id,
-            name: function.name.clone(),
-            generator: function.generator.clone(),
-        })
-        .collect();
 
     let schedule_started = std::time::Instant::now();
     let mut clock = schedule::ScheduleClock::default();
@@ -843,14 +1011,18 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
         if index > 0 && cfg.cancel.is_cancelled() {
             break;
         }
-        let stage_budget = schedule::stage_budget(
-            stage.budget,
-            index + 1 == count,
-            count == 1,
-            cfg.build_only,
-            cfg.replay.is_some(),
-            cfg.duration_secs,
-        );
+        let stage_budget = if cfg.function_duration_secs.is_some() {
+            budget
+        } else {
+            schedule::stage_budget(
+                stage.budget,
+                index + 1 == count,
+                count == 1,
+                cfg.build_only,
+                cfg.replay.is_some(),
+                cfg.duration_secs,
+            )
+        };
         let seed = stage.engine.descriptor().generic_seed.then(|| seeds.next());
         let stage_entropy = match replay_entropy.take() {
             Some(entropy) if cfg.replay.is_some() => entropy,
@@ -871,23 +1043,29 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
                 index,
                 count,
                 engine,
-                budget_secs: stage_budget.seconds(),
+                budget_secs: stage_budget.campaign_seconds(),
                 seed,
             });
         }
         let stage_started = std::time::Instant::now();
-        let outcome = {
+        let tree_stage = !cfg.build_only && stage.engine.descriptor().producer_options;
+        let stage_functions: Vec<_> = staged
+            .functions
+            .iter()
+            .filter(|function| !tree_stage || !blocked.contains(&function.generator))
+            .map(|function| CampaignFunction {
+                post_defaults: function.post_defaults.clone(),
+                target_id: function.target_id,
+                name: function.name.clone(),
+                generator: function.generator.clone(),
+            })
+            .collect();
+        let outcome = if stage_functions.is_empty() {
+            Err(CampaignError::NoRunnableGenerators)
+        } else {
             let _phase = cfg.reporter.phase(Phase::Campaign);
             stage.engine.campaign(CampaignConfig {
-                functions: functions
-                    .iter()
-                    .map(|function| CampaignFunction {
-                        post_defaults: function.post_defaults.clone(),
-                        target_id: function.target_id,
-                        name: function.name.clone(),
-                        generator: function.generator.clone(),
-                    })
-                    .collect(),
+                functions: stage_functions,
                 wire_module: staged.wire_module.clone(),
                 production_modules: staged.production_modules.clone(),
                 generator_path: generator_path.clone(),
@@ -910,7 +1088,7 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
                 journal: cfg.journal(),
                 caller_protected_paths: {
                     let mut paths = cfg.campaign_protected_paths();
-                    if let Some(sources) = &custom_generators {
+                    if let Some(sources) = custom_generators {
                         paths.extend(sources.protected_paths());
                     }
                     paths
@@ -1105,6 +1283,7 @@ pub fn run(cfg: &RunConfig) -> Result<Report, DriverError> {
 
     Ok(Report {
         function: selected_function,
+        unsupported: Vec::new(),
         entropy: schedule.descriptor().generic_seed.then_some(entropy_source),
         budget: Some(budget),
         campaign,

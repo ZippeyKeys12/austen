@@ -60,7 +60,7 @@ impl<'a> GenDeclarations<'a> {
     }
 
     pub fn find_struct(self, tag: &Sym) -> Option<&'a StructDef> {
-        self.structs.iter().find(|(t, _)| t == tag).map(|(_, d)| d)
+        StructDef::find_in(self.structs, tag)
     }
 
     pub fn find_function(self, name: &Sym) -> Option<&'a LogicalFunctionDef> {
@@ -257,52 +257,6 @@ impl GenModule {
 
 pub(in crate::gen_dsl) fn call_graph_of(defs: &[(Sym, GenDef)]) -> SymMap<SymSet> {
     defs.iter()
-        .map(|(name, def)| (name.clone(), calls_of(&def.body)))
+        .map(|(name, def)| (name.clone(), def.body.callees()))
         .collect()
-}
-
-pub(in crate::gen_dsl) fn transitive_closure(graph: &SymMap<SymSet>) -> SymMap<SymSet> {
-    graph
-        .iter()
-        .map(|(v, direct)| {
-            let mut seen = SymSet::new();
-            let mut stack: Vec<Sym> = direct.iter().cloned().collect();
-            while let Some(s) = stack.pop() {
-                if seen.insert(s.clone())
-                    && let Some(next) = graph.get(&s)
-                {
-                    stack.extend(next.iter().cloned());
-                }
-            }
-            (v.clone(), seen)
-        })
-        .collect()
-}
-
-fn calls_of(gt: &GenTerm) -> SymSet {
-    let mut out = SymSet::new();
-    collect_calls(gt, &mut out);
-    out
-}
-
-fn collect_calls(gt: &GenTerm, out: &mut SymSet) {
-    match &gt.term {
-        GenTermKind::Arbitrary | GenTermKind::Return(_) => {}
-        GenTermKind::Call { fsym, .. } => {
-            out.insert(fsym.clone());
-        }
-        GenTermKind::Asgn { rest, .. }
-        | GenTermKind::WriteChoice { rest, .. }
-        | GenTermKind::Assert { rest, .. }
-        | GenTermKind::Map { body: rest, .. }
-        | GenTermKind::Scope { body: rest, .. } => collect_calls(rest, out),
-        GenTermKind::LetStar { value, rest, .. } => {
-            collect_calls(value, out);
-            collect_calls(rest, out);
-        }
-        GenTermKind::Ite { then_, else_, .. } => {
-            collect_calls(then_, out);
-            collect_calls(else_, out);
-        }
-    }
 }

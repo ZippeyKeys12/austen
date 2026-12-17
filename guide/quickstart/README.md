@@ -2,7 +2,7 @@
 
 The supplied [specification](spec.json) says that `identity(x)` must return `x`.
 [correct.c](correct.c) does so, while [buggy.c](buggy.c) deliberately returns zero for odd inputs.
-Both have the same C signature and CN specification, so they use the same exported JSON.
+Both have the same C signature and specification, so they use the same JSON file.
 
 Install Austen with Bennet, Darcy, and Wickham using the [installation guide](../installation.md).
 Run the following commands from the repository root. The examples put generated files under `target/guide/`.

@@ -31,6 +31,7 @@ impl SmtReasoner {
         let config = SolverConfig {
             timeout: Some(QUERY_TIMEOUT),
             memory_max_mb: None,
+            work_limit: None,
         };
         Self {
             translator: Translator::with_pointers(Program::default(), PointerEncoding::Address),

@@ -1,3 +1,4 @@
+use crate::gen_dsl::lang::call_graph::CallGraph;
 use crate::gen_dsl::{GenDef, GenTerm, Id, IndexTerm, Sym, SymMap, SymSet};
 use crate::spec::{ArgType, Clause, ClauseShapeError, FunctionSpec, Lat, PredicateDef, SpecModule};
 
@@ -5,7 +6,7 @@ use crate::spec::convert::lat::transform_it_lat;
 use crate::spec::convert::{ConvertError, Cx};
 
 pub fn member_id(sym: &Sym) -> Id {
-    Id(sym.name.clone().unwrap_or_else(|| sym.num.to_string()))
+    Id::of_sym(sym)
 }
 
 fn retain_declared_globals(vars: SymMap<crate::gen_dsl::BaseType>, declared: &SymSet) -> SymSet {
@@ -182,30 +183,7 @@ pub fn recursive_predicates(module: &SpecModule) -> SymSet {
         .iter()
         .map(|pred| (pred.name.clone(), pred.callees()))
         .collect();
-    self_reaching(&edges)
-}
-
-pub(in crate::spec) fn self_reaching(edges: &SymMap<Vec<Sym>>) -> SymSet {
-    edges
-        .keys()
-        .filter(|name| reaches_itself(edges, name))
-        .cloned()
-        .collect()
-}
-
-fn reaches_itself(edges: &SymMap<Vec<Sym>>, start: &Sym) -> bool {
-    let mut seen = SymSet::new();
-    let mut stack: Vec<Sym> = edges.get(start).cloned().unwrap_or_default();
-    while let Some(node) = stack.pop() {
-        if node == *start {
-            return true;
-        }
-        if !seen.insert(node.clone()) {
-            continue;
-        }
-        stack.extend(edges.get(&node).cloned().unwrap_or_default());
-    }
-    false
+    CallGraph::new(&edges).recursive_names().cloned().collect()
 }
 
 pub fn spec_arg_type(func: &FunctionSpec) -> Result<ArgType<()>, ConvertError> {
@@ -217,7 +195,7 @@ pub fn spec_arg_type(func: &FunctionSpec) -> Result<ArgType<()>, ConvertError> {
         let bt = crate::spec::convert::param_base_type(&param.ty)
             .ok_or_else(|| ConvertError::UnsupportedParam(param.ty.clone()))?;
         let sym = Sym {
-            name: Some(param.name.clone()),
+            name: Some(param.name.as_str().into()),
             num: i as u64,
         };
         at = ArgType::Computational((sym, bt), Box::new(at));

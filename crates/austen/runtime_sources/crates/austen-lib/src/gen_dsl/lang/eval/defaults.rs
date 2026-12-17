@@ -2,23 +2,27 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
+use num_bigint::{BigInt, Sign as IntegerSign};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use super::Evaluator;
 use crate::gen_dsl::choice::draws::{ChoiceTape, Draw, DrawSource, Site};
+use crate::gen_dsl::dsl::base_type_text;
 use crate::gen_dsl::{BaseType, GenModule, Sign, SplitMix64, TestCaseSize, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DefaultError {
-    #[error("input defaults do not support base type {bt:?}")]
+    #[error("input defaults do not support base type `{}`", base_type_text(.bt))]
     UnsupportedBaseType { bt: BaseType },
+    #[error("integer input default needs {bytes} bytes, exceeding the wire resource limit {limit}")]
+    IntegerTooLarge { bytes: u64, limit: u64 },
     #[error("input-default width {bits} is not representable")]
     UnrepresentableWidth { bits: u16 },
-    #[error("input has no default choice for base type {bt:?}")]
+    #[error("input has no default choice for base type `{}`", base_type_text(.bt))]
     MissingChoice { bt: BaseType },
-    #[error("input supplied conflicting default choices for base type {bt:?}")]
+    #[error("input supplied conflicting default choices for base type `{}`", base_type_text(.bt))]
     ConflictingChoice { bt: BaseType },
-    #[error("input-default value {value} does not fit {bits} unsigned bits for {bt:?}")]
+    #[error("input-default value {value} does not fit {bits} unsigned bits for `{}`", base_type_text(.bt))]
     ValueOutOfRange {
         bt: BaseType,
         value: i128,
@@ -26,13 +30,34 @@ pub enum DefaultError {
     },
 }
 
+const MAX_INTEGER_DEFAULT_BYTES: u64 = 1 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DefaultValue {
+    Scalar(i128),
+    Integer(BigInt),
+}
+
+impl Serialize for DefaultValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Scalar(raw) => serializer.serialize_i128(*raw),
+            Self::Integer(value) => serializer.serialize_str(&value.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DefaultChoice {
     ty: BaseType,
-    raw: i128,
+    raw: DefaultValue,
 }
 
 impl DefaultChoice {
+    pub fn validate_type(ty: &BaseType) -> Result<(), DefaultError> {
+        Codec::of(ty).map(|_| ())
+    }
+
     pub fn width_for(ty: &BaseType) -> Result<u16, DefaultError> {
         match ty {
             BaseType::Bool => Ok(1),
@@ -47,41 +72,110 @@ impl DefaultChoice {
     }
 
     pub fn new(ty: BaseType, raw: i128) -> Result<Self, DefaultError> {
-        let bits = Self::width_for(&ty)?;
-        if raw < 0 || (bits < 127 && raw >= 1i128 << bits) {
-            return Err(DefaultError::ValueOutOfRange {
-                bt: ty,
-                value: raw,
-                bits,
-            });
+        match Codec::of(&ty)? {
+            Codec::Integer => Self::integer(raw.into()),
+            Codec::Scalar(bits) => Ok(Self {
+                raw: DefaultValue::Scalar(check_unsigned(&ty, raw, bits)?),
+                ty,
+            }),
         }
-        Ok(Self { ty, raw })
+    }
+
+    pub fn integer(value: BigInt) -> Result<Self, DefaultError> {
+        check_integer_length(value.bits().div_ceil(8))?;
+        Ok(Self {
+            ty: BaseType::Integer,
+            raw: DefaultValue::Integer(value),
+        })
     }
 
     pub fn ty(&self) -> &BaseType {
         &self.ty
     }
-    pub fn raw(&self) -> i128 {
-        self.raw
+    pub fn raw(&self) -> Option<i128> {
+        match &self.raw {
+            DefaultValue::Scalar(raw) => Some(*raw),
+            DefaultValue::Integer(_) => None,
+        }
     }
-    pub fn width(&self) -> u16 {
-        Self::width_for(&self.ty).expect("validated default type")
+    pub fn integer_value(&self) -> Option<&BigInt> {
+        match &self.raw {
+            DefaultValue::Integer(value) => Some(value),
+            DefaultValue::Scalar(_) => None,
+        }
+    }
+    pub fn width(&self) -> Option<u16> {
+        Self::width_for(&self.ty).ok()
     }
     pub fn as_value(&self) -> Value {
-        crate::gen_dsl::choice::translate::scalar_value(self.raw, &self.ty)
-            .expect("validated scalar default")
+        match &self.raw {
+            DefaultValue::Scalar(raw) => {
+                crate::gen_dsl::choice::translate::scalar_value(*raw, &self.ty)
+                    .expect("validated scalar default")
+            }
+            DefaultValue::Integer(value) => {
+                Value::Scalar(crate::gen_dsl::Scalar::Int(value.clone()))
+            }
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for DefaultChoice {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            struct BinaryChoice;
+            impl<'de> serde::de::Visitor<'de> for BinaryChoice {
+                type Value = DefaultChoice;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("an input-default type followed by its raw value")
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut sequence: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let ty: BaseType = sequence
+                        .next_element()?
+                        .ok_or_else(|| A::Error::missing_field("ty"))?;
+                    if matches!(ty, BaseType::Integer) {
+                        let raw: String = sequence
+                            .next_element()?
+                            .ok_or_else(|| A::Error::missing_field("raw"))?;
+                        let value = raw.parse().map_err(A::Error::custom)?;
+                        DefaultChoice::integer(value).map_err(A::Error::custom)
+                    } else {
+                        let raw: i128 = sequence
+                            .next_element()?
+                            .ok_or_else(|| A::Error::missing_field("raw"))?;
+                        DefaultChoice::new(ty, raw).map_err(A::Error::custom)
+                    }
+                }
+            }
+            return deserializer.deserialize_struct("DefaultChoice", &["ty", "raw"], BinaryChoice);
+        }
         #[derive(Deserialize)]
         struct Raw {
             ty: BaseType,
-            raw: i128,
+            raw: Box<serde_json::value::RawValue>,
         }
-        let raw = Raw::deserialize(deserializer)?;
-        Self::new(raw.ty, raw.raw).map_err(D::Error::custom)
+        let Raw { ty, raw } = Raw::deserialize(deserializer)?;
+        let token = raw.get();
+        if ty == BaseType::Integer {
+            let value = if token.starts_with('"') {
+                serde_json::from_str::<String>(token)
+                    .map_err(D::Error::custom)?
+                    .parse()
+            } else {
+                token.parse()
+            }
+            .map_err(D::Error::custom)?;
+            return Self::integer(value).map_err(D::Error::custom);
+        }
+        let value = token
+            .parse::<i128>()
+            .map_err(|_| D::Error::custom("scalar input default must be an exact i128 integer"))?;
+        Self::new(ty, value).map_err(D::Error::custom)
     }
 }
 
@@ -97,9 +191,13 @@ impl Hash for DefaultChoice {
                 (*sign == Sign::Signed).hash(state);
                 bits.hash(state);
             }
+            BaseType::Integer => 2u8.hash(state),
             _ => unreachable!("validated default type"),
         }
-        self.raw.hash(state);
+        match &self.raw {
+            DefaultValue::Scalar(raw) => raw.hash(state),
+            DefaultValue::Integer(value) => value.hash(state),
+        }
     }
 }
 
@@ -136,7 +234,6 @@ impl DefaultChoices {
     }
     fn merge(&mut self, choices: &Self) -> Result<(), DefaultError> {
         for choice in choices.iter() {
-            DefaultChoice::new(choice.ty.clone(), choice.raw)?;
             if self.get(&choice.ty).is_some_and(|old| old != choice) {
                 return Err(DefaultError::ConflictingChoice {
                     bt: choice.ty.clone(),
@@ -190,7 +287,7 @@ impl DefaultTypes {
         let mut unsupported = None;
         let supported = types
             .into_iter()
-            .filter(|ty| match DefaultChoice::width_for(ty) {
+            .filter(|ty| match DefaultChoice::validate_type(ty) {
                 Ok(_) => true,
                 Err(error) => {
                     unsupported.get_or_insert(error);
@@ -229,7 +326,7 @@ impl TryFrom<Vec<BaseType>> for DefaultTypes {
             return Err(DefaultTypesError::NonCanonical);
         }
         for ty in &types {
-            DefaultChoice::width_for(ty)?;
+            DefaultChoice::validate_type(ty)?;
         }
         Ok(Self(types))
     }
@@ -238,6 +335,160 @@ impl<'de> Deserialize<'de> for DefaultTypes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::try_from(Vec::<BaseType>::deserialize(deserializer)?).map_err(D::Error::custom)
     }
+}
+
+fn encode_integer(tape: &mut ChoiceTape, value: &BigInt) -> Result<(), DefaultError> {
+    let bytes = if value.sign() == IntegerSign::NoSign {
+        Vec::new()
+    } else {
+        value.magnitude().to_bytes_le()
+    };
+    check_integer_length(bytes.len() as u64)?;
+    tape.push(i128::from(value.sign() == IntegerSign::Minus), 1);
+    tape.push(bytes.len() as i128, 32);
+    for byte in bytes {
+        tape.push(i128::from(byte), 8);
+    }
+    Ok(())
+}
+
+fn check_integer_length(bytes: u64) -> Result<(), DefaultError> {
+    if bytes > MAX_INTEGER_DEFAULT_BYTES {
+        Err(DefaultError::IntegerTooLarge {
+            bytes,
+            limit: MAX_INTEGER_DEFAULT_BYTES,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+const FOLDED_INTEGER_BYTES: u64 = 16;
+
+const _: () = assert!(
+    FOLDED_INTEGER_BYTES <= MAX_INTEGER_DEFAULT_BYTES,
+    "an over-limit length must fold to a length within the wire limit"
+);
+
+fn fold_integer_length(raw: u64) -> u64 {
+    if raw <= MAX_INTEGER_DEFAULT_BYTES {
+        raw
+    } else {
+        raw % (FOLDED_INTEGER_BYTES + 1)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Codec {
+    Scalar(u16),
+    Integer,
+}
+
+impl Codec {
+    fn of(ty: &BaseType) -> Result<Self, DefaultError> {
+        match ty {
+            BaseType::Integer => Ok(Self::Integer),
+            _ => DefaultChoice::width_for(ty).map(Self::Scalar),
+        }
+    }
+
+    fn sample(
+        self,
+        ty: &BaseType,
+        rng: &mut SplitMix64,
+        size: TestCaseSize,
+    ) -> Result<DefaultChoice, DefaultError> {
+        match self {
+            Self::Integer => DefaultChoice::integer(
+                crate::gen_dsl::rand_like::sized::sized_integer(rng, size).into(),
+            ),
+            Self::Scalar(bits) => {
+                let raw = crate::gen_dsl::sized_scalar(rng, size.get(), ty)
+                    .expect("validated scalar type")
+                    .map_err(|_| DefaultError::UnrepresentableWidth { bits })?;
+                DefaultChoice::new(ty.clone(), raw)
+            }
+        }
+    }
+
+    fn encode(
+        self,
+        ty: &BaseType,
+        value: &Value,
+        tape: &mut ChoiceTape,
+    ) -> Result<(), DefaultError> {
+        match self {
+            Self::Integer => {
+                let Value::Scalar(crate::gen_dsl::Scalar::Int(integer)) = value else {
+                    unreachable!("validated Integer default")
+                };
+                encode_integer(tape, integer)
+            }
+            Self::Scalar(bits) => {
+                let raw = crate::gen_dsl::choice::translate::choice_value(value, ty)
+                    .ok_or(DefaultError::UnrepresentableWidth { bits })?;
+                tape.push(raw, bits);
+                Ok(())
+            }
+        }
+    }
+
+    fn decode(
+        self,
+        ty: &BaseType,
+        draws: &mut dyn DrawSource,
+    ) -> Result<DefaultChoice, DefaultError> {
+        match self {
+            Self::Integer => DefaultChoice::integer(decode_integer(draws)?),
+            Self::Scalar(bits) => DefaultChoice::new(ty.clone(), draw_raw(draws, ty, bits)?),
+        }
+    }
+}
+
+fn check_unsigned(ty: &BaseType, raw: i128, bits: u16) -> Result<i128, DefaultError> {
+    if raw < 0 || (bits < 127 && raw >= 1i128 << bits) {
+        Err(DefaultError::ValueOutOfRange {
+            bt: ty.clone(),
+            value: raw,
+            bits,
+        })
+    } else {
+        Ok(raw)
+    }
+}
+
+fn draw_raw(draws: &mut dyn DrawSource, ty: &BaseType, width: u16) -> Result<i128, DefaultError> {
+    Ok(draws
+        .draw(Site::new(width))
+        .ok_or_else(|| DefaultError::MissingChoice { bt: ty.clone() })?
+        .at(width)
+        .value)
+}
+
+fn default_draw(
+    draws: &mut dyn DrawSource,
+    ty: &BaseType,
+    width: u16,
+) -> Result<i128, DefaultError> {
+    check_unsigned(ty, draw_raw(draws, ty, width)?, width)
+}
+
+fn decode_integer(draws: &mut dyn DrawSource) -> Result<BigInt, DefaultError> {
+    let ty = BaseType::Integer;
+    let negative = default_draw(draws, &ty, 1)? != 0;
+    let length = fold_integer_length(default_draw(draws, &ty, 32)? as u64);
+    let mut bytes = Vec::with_capacity(length as usize);
+    for _ in 0..length {
+        bytes.push(default_draw(draws, &ty, 8)? as u8);
+    }
+    Ok(BigInt::from_bytes_le(
+        if negative {
+            IntegerSign::Minus
+        } else {
+            IntegerSign::Plus
+        },
+        &bytes,
+    ))
 }
 
 pub(super) trait Source {
@@ -408,7 +659,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn resolve_default_inner(&self, ty: &BaseType) -> Result<Value, DefaultError> {
-        let width = DefaultChoice::width_for(ty)?;
+        let codec = Codec::of(ty)?;
         match &mut *self.defaults.borrow_mut() {
             Runtime::Disabled => Err(DefaultError::MissingChoice { bt: ty.clone() }),
             Runtime::Fixed(choices) => choices
@@ -421,10 +672,7 @@ impl<'a> Evaluator<'a> {
                 if let Some(value) = choices.get_value(ty) {
                     return Ok(value);
                 }
-                let raw = crate::gen_dsl::sized_scalar(rng, size.get(), ty)
-                    .expect("validated scalar type")
-                    .map_err(|_| DefaultError::UnrepresentableWidth { bits: width })?;
-                let choice = DefaultChoice::new(ty.clone(), raw)?;
+                let choice = codec.sample(ty, rng, *size)?;
                 let value = choice.as_value();
                 choices.insert(choice);
                 Ok(value)
@@ -436,9 +684,7 @@ impl<'a> Evaluator<'a> {
             } => {
                 let value = source.resolve(ty)?;
                 if emitted.insert(ty.clone()) {
-                    let raw = crate::gen_dsl::choice::translate::choice_value(&value, ty)
-                        .ok_or(DefaultError::UnrepresentableWidth { bits: width })?;
-                    tape.push(raw, width);
+                    codec.encode(ty, &value, tape)?;
                 }
                 Ok(value)
             }
@@ -446,12 +692,7 @@ impl<'a> Evaluator<'a> {
                 if let Some(value) = choices.get_value(ty) {
                     return Ok(value);
                 }
-                let raw = draws
-                    .draw(Site::new(width))
-                    .ok_or_else(|| DefaultError::MissingChoice { bt: ty.clone() })?
-                    .at(width)
-                    .value;
-                let choice = DefaultChoice::new(ty.clone(), raw)?;
+                let choice = codec.decode(ty, *draws)?;
                 let value = choice.as_value();
                 choices.insert(choice);
                 Ok(value)

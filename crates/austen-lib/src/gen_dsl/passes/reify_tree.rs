@@ -69,7 +69,7 @@ fn embed(term: GenTerm, sites: &mut SiteGen, mode: &mut Recording) -> GenTerm {
             perm,
             body,
         } => {
-            let tag = var.name.clone().unwrap_or_else(|| "map".into());
+            let tag = var.name.as_deref().unwrap_or("map").to_owned();
             let sid = sites.scope(tag);
             let body = embed(*body, sites, mode);
             GenTerm::scope(sid, GenTerm::scoped_map((var, var_bt, perm), body))

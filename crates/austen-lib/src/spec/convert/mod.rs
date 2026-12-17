@@ -59,6 +59,12 @@ pub enum ConvertError {
     GuardedLastClause { name: Sym },
     #[error("generator {name:?} is defined twice")]
     DuplicateGenerator { name: Sym },
+    #[error("Owned _Bool binding {binder:?} requires {expected:?}, found {actual:?}")]
+    BoolBindingType {
+        binder: Sym,
+        expected: BaseType,
+        actual: BaseType,
+    },
     #[error("expected a map base type for an iterated resource, got {bt:?}")]
     NotAMapBaseType { bt: BaseType },
     #[error("clauses of {name:?} return different types: {then_:?} vs {else_:?}")]
@@ -147,6 +153,7 @@ pub struct Conversion {
     pub wire: GenModule,
     pub production: GenModule,
     pub functions: Vec<ConvertedFunction>,
+    pub unsupported: Vec<crate::gen_dsl::passes::UnsupportedPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,7 +368,7 @@ pub fn transform_observed_with_options(
 
 pub fn transform_staged_observed_with_options(
     mut module: SpecModule,
-    selected_target_id: Option<u8>,
+    selected_target_ids: Option<&[u8]>,
     passes: PassProfile,
     options: PassOptions,
     observe: &mut dyn FnMut(&'static str, &Sym, &GenDef),
@@ -369,21 +376,27 @@ pub fn transform_staged_observed_with_options(
     validate_function_table(&module)?;
     close_logical_function_globals(&mut module);
 
-    let conversion = if let Some(target_id) = selected_target_id {
+    let conversion = if let Some(target_ids) = selected_target_ids {
         let count = module.functions.len();
-        let function = module
-            .functions
-            .get(usize::from(target_id))
-            .cloned()
-            .ok_or(ConvertError::UnknownTargetId { target_id, count })?;
-        let functions = std::mem::replace(&mut module.functions, vec![function]);
-        let converted = transform_prepared_observed_with_options(
-            &module,
-            Some(target_id),
-            passes,
-            options,
-            observe,
-        );
+        for &target_id in target_ids {
+            if usize::from(target_id) >= count {
+                return Err(ConvertError::UnknownTargetId { target_id, count });
+            }
+        }
+        let ids: Vec<u8> = (0..count)
+            .map(|id| id as u8)
+            .filter(|id| target_ids.contains(id))
+            .collect();
+        if ids.is_empty() {
+            return Err(ConvertError::NoFunctions);
+        }
+        let selected = ids
+            .iter()
+            .map(|&id| module.functions[usize::from(id)].clone())
+            .collect();
+        let functions = std::mem::replace(&mut module.functions, selected);
+        let converted =
+            transform_prepared_observed_with_options(&module, Some(&ids), passes, options, observe);
         module.functions = functions;
         converted?
     } else {
@@ -398,7 +411,7 @@ pub fn transform_staged_observed_with_options(
 
 fn transform_prepared_observed_with_options(
     module: &SpecModule,
-    selected_target_id: Option<u8>,
+    selected_target_ids: Option<&[u8]>,
     passes: PassProfile,
     options: PassOptions,
     observe: &mut dyn FnMut(&'static str, &Sym, &GenDef),
@@ -446,7 +459,7 @@ fn transform_prepared_observed_with_options(
             (post, _) => post,
         };
         converted_functions.push(ConvertedFunction {
-            target_id: selected_target_id.unwrap_or(target_id as u8),
+            target_id: selected_target_ids.map_or(target_id as u8, |ids| ids[target_id]),
             name: func.name.clone(),
             generator: name.clone(),
             post,
@@ -523,6 +536,7 @@ fn transform_prepared_observed_with_options(
         wire: staged.wire,
         production: staged.production,
         functions: converted_functions,
+        unsupported: staged.unsupported,
     })
 }
 
@@ -563,7 +577,7 @@ fn struct_table(
                     ty: ty.name.clone(),
                     field: field.name.clone(),
                 })?;
-            members.push((Id(field.name.clone()), ct));
+            members.push((Id::new(&field.name), ct));
         }
         table.push((tags[&ty.name].clone(), StructDef { members }));
     }

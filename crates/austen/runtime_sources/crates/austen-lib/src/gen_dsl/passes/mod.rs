@@ -4,6 +4,7 @@ pub mod choice_effects;
 pub mod destruct_arbitrary;
 pub mod destruct_products;
 pub mod each_fusion;
+mod erase_asgn_values;
 pub mod flip_ifs;
 mod framework;
 pub mod heap_args;
@@ -19,6 +20,7 @@ pub mod pointees;
 pub mod prune_args;
 pub mod prune_call_graph;
 pub mod prune_returns;
+pub mod prune_unsupported;
 pub mod push_pull;
 pub mod reify_tree;
 pub mod remove_unused;
@@ -45,16 +47,14 @@ pub use destruct_arbitrary::destruct_arbitrary;
 pub use destruct_products::destruct_products;
 pub use each_fusion::each_fusion;
 pub use flip_ifs::flip_ifs;
-#[allow(unused_imports)]
-pub(in crate::gen_dsl) use framework::GeneratorPass;
 #[cfg(feature = "smt")]
 pub(in crate::gen_dsl) use framework::SmtPruningPass;
 pub(in crate::gen_dsl) use framework::{
     AnnotatePointeesPass, ApplyArrayMaxLengthPass, DestructArbitraryPass, DestructProductsPass,
-    EachFusionPass, FlipIfsPass, ForEachGenerator, GenModulePass, HeapArgsPass, InlineGenPass,
-    NormalizeScopesPass, PruneArgsPass, PruneReturnsPass, ReifyTreePass, ReorderPass,
-    SimplifyGenPass, SinkArgsPass, SizeGeneratorsPass, SpecializeGuardedChoicesPass,
-    SpecializeSingletonPass, UnfoldPass,
+    EachFusionPass, FlipIfsPass, ForEachGenerator, GenModulePass, GeneratorPass, HeapArgsPass,
+    InlineGenPass, NormalizeScopesPass, PruneArgsPass, PruneReturnsPass, PruneUnsupportedPass,
+    ReifyTreePass, ReorderPass, SimplifyGenPass, SinkArgsPass, SizeGeneratorsPass,
+    SpecializeGuardedChoicesPass, SpecializeSingletonPass, UnfoldPass,
 };
 pub use heap_args::heap_args;
 pub use inline_gen::{InlineMode, inline_gen};
@@ -67,6 +67,9 @@ pub use pointees::annotate_pointees;
 pub use prune_args::prune_args;
 pub use prune_call_graph::prune_call_graph;
 pub use prune_returns::prune_returns;
+pub use prune_unsupported::{
+    BlockReason, BlockedSite, Blocker, UnsupportedPath, prune_unsupported,
+};
 pub use push_pull::{MAX_PUSH_GROWTH, push_pull, push_pull_bounded};
 pub use reify_tree::{reify_tree, scope_choices};
 pub use remove_unused::remove_unused;
@@ -86,6 +89,7 @@ pub use undrawable_defaults::undrawable_defaults_to_unknown;
 pub use unfold::unfold;
 pub use unfold_maps::unfold_maps;
 
+use crate::gen_dsl::dsl::{c_type_text, sym_text};
 use crate::gen_dsl::lang::base_type::BaseType;
 use crate::gen_dsl::lang::gen_term::{GenTerm, GenTermKind, ScopeName};
 use crate::gen_dsl::lang::sctype::Sctype;
@@ -223,15 +227,15 @@ impl PassProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransformError {
-    #[error("unknown struct tag {tag:?}")]
+    #[error("unknown struct tag `{}`", sym_text(.tag))]
     UnknownStruct { tag: Sym },
     #[error("cannot draw an array of unknown length")]
     UnsizedArray,
     #[error("array length {len} is not representable as an index")]
     ArrayLenOutOfRange { len: usize },
-    #[error("no logical base type for C type {ct:?}")]
+    #[error("no logical base type for C type `{}`", c_type_text(.ct))]
     UnsupportedSctype { ct: Sctype },
-    #[error("unsupported index type {bt:?} in permission")]
+    #[error("no bound for index type {bt:?} in permission")]
     UnsupportedIndexType { bt: BaseType },
     #[error("spine dependencies cycle at {sym:?}")]
     CyclicSpineDependency { sym: Sym },

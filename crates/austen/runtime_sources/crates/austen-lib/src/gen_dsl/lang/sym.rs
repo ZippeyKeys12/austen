@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sym {
-    pub name: Option<String>,
+    #[serde(default, deserialize_with = "super::shared_str::optional")]
+    pub name: Option<Arc<str>>,
     pub num: u64,
 }
 
@@ -34,6 +36,27 @@ impl std::hash::Hash for Sym {
     }
 }
 
+impl Sym {
+    pub fn source_name(&self) -> String {
+        self.pp_string()
+    }
+
+    pub fn pp_string(&self) -> String {
+        self.pp_name(ToString::to_string)
+    }
+
+    pub(super) fn pp_arc(&self) -> Arc<str> {
+        self.pp_name(Arc::clone)
+    }
+
+    fn pp_name<T: From<String>>(&self, named: impl FnOnce(&Arc<str>) -> T) -> T {
+        match &self.name {
+            Some(name) => named(name),
+            None => format!("fresh_{}", self.num).into(),
+        }
+    }
+}
+
 pub type SymSet = BTreeSet<Sym>;
 pub type SymMap<V> = BTreeMap<Sym, V>;
 
@@ -57,7 +80,7 @@ impl SymGen {
         let num = self.next;
         self.next += 1;
         Sym {
-            name: Some(name.to_owned()),
+            name: Some(name.into()),
             num,
         }
     }

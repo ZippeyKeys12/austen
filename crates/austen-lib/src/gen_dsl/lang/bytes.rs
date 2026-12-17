@@ -43,7 +43,7 @@ pub fn value_bytes(value: &Value, ct: &Sctype, structs: &[(Sym, StructDef)]) -> 
             if vtag != tag {
                 return None;
             }
-            let def = structs.iter().find(|(s, _)| s == tag).map(|(_, d)| d)?;
+            let def = StructDef::find_in(structs, tag)?;
             let layout = def.layout_in(structs)?;
             if fields.len() != def.members.len() {
                 return None;
@@ -119,7 +119,7 @@ pub fn value_from_bytes(bytes: &[u8], ct: &Sctype, structs: &[(Sym, StructDef)])
             Some(Value::Scalar(Scalar::pointer(addr)))
         }
         Sctype::Struct(tag) => {
-            let def = structs.iter().find(|(s, _)| s == tag).map(|(_, d)| d)?;
+            let def = StructDef::find_in(structs, tag)?;
             let layout = def.layout_in(structs)?;
             let fields = def
                 .members

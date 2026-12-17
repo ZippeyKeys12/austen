@@ -6,6 +6,7 @@ use austen_lib::gen_dsl::RejectReason;
 pub(crate) enum FailureKind {
     Assert,
     Assign,
+    PointerOrder,
     Depth,
     Timeout,
 }

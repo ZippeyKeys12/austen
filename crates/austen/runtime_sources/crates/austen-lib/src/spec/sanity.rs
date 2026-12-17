@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::gen_dsl::lang::call_graph::CallGraph;
 use crate::spec::{
     BaseType, BinOp, CType, ClauseShapeError, Const, IndexTerm, Init, Lat, LogicalConstraint,
     Pattern, PatternKind, PredicateDef, Request, RequestName, Sctype, SpecModule, Sym, Term, UnOp,
@@ -13,37 +13,19 @@ pub const DEFAULT_PROJECTION_DEPTH: usize = 6;
 const MAX_FLOW_FACTS: usize = 512;
 const MAX_CONDITION_RELATIONS: usize = 1_024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DiagnosticCode {
-    TrivialPostcondition,
-    ReturnUnmentioned,
-    OutputPartiallyConstrained,
-    ResourceContentsUnconstrained,
-    NoInputOutputRelation,
-    InputNotUsedInPost,
+stable_tokens! {
+    pub enum DiagnosticCode {
+        TrivialPostcondition => "ASC_TRIVIAL_POSTCONDITION",
+        ReturnUnmentioned => "ASC_RETURN_UNMENTIONED",
+        OutputPartiallyConstrained => "ASC_OUTPUT_PARTIALLY_CONSTRAINED",
+        ResourceContentsUnconstrained => "ASC_RESOURCE_CONTENTS_UNCONSTRAINED",
+        NoInputOutputRelation => "ASC_NO_INPUT_OUTPUT_RELATION",
+        InputNotUsedInPost => "ASC_INPUT_NOT_USED_IN_POST",
+    }
+    from_str UnknownDiagnosticCode;
 }
 
 impl DiagnosticCode {
-    pub const ALL: [DiagnosticCode; 6] = [
-        DiagnosticCode::TrivialPostcondition,
-        DiagnosticCode::ReturnUnmentioned,
-        DiagnosticCode::OutputPartiallyConstrained,
-        DiagnosticCode::ResourceContentsUnconstrained,
-        DiagnosticCode::NoInputOutputRelation,
-        DiagnosticCode::InputNotUsedInPost,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            DiagnosticCode::TrivialPostcondition => "ASC_TRIVIAL_POSTCONDITION",
-            DiagnosticCode::ReturnUnmentioned => "ASC_RETURN_UNMENTIONED",
-            DiagnosticCode::OutputPartiallyConstrained => "ASC_OUTPUT_PARTIALLY_CONSTRAINED",
-            DiagnosticCode::ResourceContentsUnconstrained => "ASC_RESOURCE_CONTENTS_UNCONSTRAINED",
-            DiagnosticCode::NoInputOutputRelation => "ASC_NO_INPUT_OUTPUT_RELATION",
-            DiagnosticCode::InputNotUsedInPost => "ASC_INPUT_NOT_USED_IN_POST",
-        }
-    }
-
     pub const fn severity(self) -> Severity {
         match self {
             DiagnosticCode::ReturnUnmentioned | DiagnosticCode::OutputPartiallyConstrained => {
@@ -57,106 +39,28 @@ impl DiagnosticCode {
     }
 }
 
-impl fmt::Display for DiagnosticCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Serialize for DiagnosticCode {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for DiagnosticCode {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let token = <std::borrow::Cow<'_, str> as Deserialize>::deserialize(d)?;
-        token.parse().map_err(serde::de::Error::custom)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown sanity diagnostic code `{0}`")]
 pub struct UnknownDiagnosticCode(String);
 
-impl FromStr for DiagnosticCode {
-    type Err = UnknownDiagnosticCode;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|code| code.as_str() == value)
-            .ok_or_else(|| UnknownDiagnosticCode(value.to_owned()))
+impl From<&str> for UnknownDiagnosticCode {
+    fn from(code: &str) -> Self {
+        UnknownDiagnosticCode(code.to_owned())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum LimitationCode {
-    DuplicateLogicalFunction,
-    DuplicatePredicate,
-    OpaquePredicate,
-    PartialSubject,
-    PredicateSummary,
-    UnboundCArguments,
-    UnknownExpression,
-    UnknownFunction,
-}
-
-impl LimitationCode {
-    pub const ALL: [LimitationCode; 8] = [
-        LimitationCode::DuplicateLogicalFunction,
-        LimitationCode::DuplicatePredicate,
-        LimitationCode::OpaquePredicate,
-        LimitationCode::PartialSubject,
-        LimitationCode::PredicateSummary,
-        LimitationCode::UnboundCArguments,
-        LimitationCode::UnknownExpression,
-        LimitationCode::UnknownFunction,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            LimitationCode::DuplicateLogicalFunction => "ASC_LIMIT_DUPLICATE_LOGICAL_FUNCTION",
-            LimitationCode::DuplicatePredicate => "ASC_LIMIT_DUPLICATE_PREDICATE",
-            LimitationCode::OpaquePredicate => "ASC_LIMIT_OPAQUE_PREDICATE",
-            LimitationCode::PartialSubject => "ASC_LIMIT_PARTIAL_SUBJECT",
-            LimitationCode::PredicateSummary => "ASC_LIMIT_PREDICATE_SUMMARY",
-            LimitationCode::UnboundCArguments => "ASC_LIMIT_UNBOUND_C_ARGUMENTS",
-            LimitationCode::UnknownExpression => "ASC_LIMIT_UNKNOWN_EXPRESSION",
-            LimitationCode::UnknownFunction => "ASC_LIMIT_UNKNOWN_FUNCTION",
-        }
+stable_tokens! {
+    pub enum LimitationCode {
+        DuplicateLogicalFunction => "ASC_LIMIT_DUPLICATE_LOGICAL_FUNCTION",
+        DuplicatePredicate => "ASC_LIMIT_DUPLICATE_PREDICATE",
+        OpaquePredicate => "ASC_LIMIT_OPAQUE_PREDICATE",
+        PartialSubject => "ASC_LIMIT_PARTIAL_SUBJECT",
+        PredicateSummary => "ASC_LIMIT_PREDICATE_SUMMARY",
+        UnboundCArguments => "ASC_LIMIT_UNBOUND_C_ARGUMENTS",
+        UnknownExpression => "ASC_LIMIT_UNKNOWN_EXPRESSION",
+        UnknownFunction => "ASC_LIMIT_UNKNOWN_FUNCTION",
     }
-}
-
-impl fmt::Display for LimitationCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for LimitationCode {
-    type Err = UnknownDiagnosticCode;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|code| code.as_str() == value)
-            .ok_or_else(|| UnknownDiagnosticCode(value.to_owned()))
-    }
-}
-
-impl Serialize for LimitationCode {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for LimitationCode {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let token = <std::borrow::Cow<'_, str> as Deserialize>::deserialize(d)?;
-        token.parse().map_err(serde::de::Error::custom)
-    }
+    from_str UnknownDiagnosticCode;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -373,7 +277,7 @@ pub fn analyze_module(module: &SpecModule, options: &SanityOptions) -> SanityRep
     Analyzer::new(module, options).run()
 }
 
-type Projection = Vec<String>;
+type Projection = Vec<Arc<str>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SubjectKey(usize);
@@ -413,16 +317,16 @@ impl Atom {
         }
     }
 
-    fn projected(&self, part: &str, limit: usize) -> Result<Self, Self> {
+    fn projected(&self, part: &Arc<str>, limit: usize) -> Result<Self, Self> {
         if self.projection.len() >= limit {
             return Err(self.clone());
         }
         let mut atom = self.clone();
-        atom.projection.push(part.to_owned());
+        atom.projection.push(part.clone());
         Ok(atom)
     }
 
-    fn project_path(&self, path: &[String], limit: usize) -> Result<Self, Self> {
+    fn project_path(&self, path: &[Arc<str>], limit: usize) -> Result<Self, Self> {
         let mut atom = self.clone();
         for part in path {
             atom = atom.projected(part, limit)?;
@@ -434,8 +338,8 @@ impl Atom {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Flow {
     direct: BTreeSet<Atom>,
-    fields: BTreeMap<String, Flow>,
-    authoritative_fields: BTreeSet<String>,
+    fields: BTreeMap<Arc<str>, Flow>,
+    authoritative_fields: BTreeSet<Arc<str>>,
     control: BTreeSet<Atom>,
     shape_control: BTreeSet<Atom>,
     conditional: BTreeSet<Atom>,
@@ -454,13 +358,16 @@ impl Flow {
         }
     }
 
-    fn field(part: impl Into<String>, flow: Flow) -> Self {
+    fn field(part: impl Into<Arc<str>>, flow: Flow) -> Self {
+        let mut out = Self::default();
+        out.set_field(part, flow);
+        out
+    }
+
+    fn set_field(&mut self, part: impl Into<Arc<str>>, flow: Flow) {
         let part = part.into();
-        Self {
-            fields: BTreeMap::from([(part.clone(), flow)]),
-            authoritative_fields: BTreeSet::from([part]),
-            ..Self::default()
-        }
+        self.fields.insert(part.clone(), flow);
+        self.authoritative_fields.insert(part);
     }
 
     fn merge(&mut self, other: &Flow) {
@@ -583,11 +490,12 @@ impl Flow {
         self.incomplete |= flow.incomplete;
     }
 
-    fn project(&self, part: &str, limit: usize) -> Flow {
+    fn project(&self, part: impl Into<Arc<str>>, limit: usize) -> Flow {
+        let part = part.into();
         let mut fallback = Flow::default();
         for atom in &self.direct {
             let conditional = self.conditional.contains(atom);
-            match atom.projected(part, limit) {
+            match atom.projected(&part, limit) {
                 Ok(atom) => {
                     if conditional {
                         fallback.conditional.insert(atom.clone());
@@ -600,7 +508,7 @@ impl Flow {
             }
         }
         for atom in &self.unknown {
-            match atom.projected(part, limit) {
+            match atom.projected(&part, limit) {
                 Ok(atom) | Err(atom) => {
                     fallback.unknown.insert(atom);
                 }
@@ -626,7 +534,7 @@ impl Flow {
         fallback.incomplete = self.incomplete;
         fallback.projection_lost = self.projection_lost;
 
-        if let Some(field) = self.fields.get(part) {
+        if let Some(field) = self.fields.get(&part) {
             let mut out = field.clone();
             let child_atoms = out.atoms();
             out.conditional.extend(
@@ -653,7 +561,7 @@ impl Flow {
             out.exclusive.extend(self.exclusive.iter().cloned());
             out.incomplete |= self.incomplete;
             out.projection_lost |= self.projection_lost;
-            if !self.authoritative_fields.contains(part) {
+            if !self.authoritative_fields.contains(&part) {
                 out.merge(&fallback);
             }
             return out;
@@ -661,9 +569,9 @@ impl Flow {
         fallback
     }
 
-    fn project_path(&self, path: &[String], limit: usize) -> Flow {
+    fn project_path(&self, path: &[Arc<str>], limit: usize) -> Flow {
         path.iter()
-            .fold(self.clone(), |flow, part| flow.project(part, limit))
+            .fold(self.clone(), |flow, part| flow.project(part.clone(), limit))
     }
 
     fn with_control(mut self, flow: &Flow) -> Self {
@@ -704,7 +612,7 @@ impl Flow {
         out
     }
 
-    fn known_constructor_projection(&self) -> Option<String> {
+    fn known_constructor_projection(&self) -> Option<&str> {
         if !self.direct.is_empty() || self.fields.len() != 1 {
             return None;
         }
@@ -712,7 +620,7 @@ impl Flow {
             .keys()
             .next()
             .filter(|field| field.starts_with('<'))
-            .cloned()
+            .map(AsRef::as_ref)
     }
 
     fn transformed(mut self) -> Self {
@@ -934,7 +842,7 @@ impl PathEvidence {
         self.locations.insert(location.clone());
     }
 
-    fn evidence_at(&self, projection: &[String]) -> (Evidence, Option<BranchCoverage>) {
+    fn evidence_at(&self, projection: &[Arc<str>]) -> (Evidence, Option<BranchCoverage>) {
         let mut coverage = Coverage::default();
         for (path, found) in &self.observed {
             if projection_matches(path, projection) {
@@ -964,11 +872,13 @@ impl PathEvidence {
     }
 }
 
-fn projection_matches(mark: &[String], leaf: &[String]) -> bool {
+fn projection_matches(mark: &[Arc<str>], leaf: &[Arc<str>]) -> bool {
     if mark.len() > leaf.len() {
         return false;
     }
-    mark.iter().zip(leaf).all(|(a, b)| a == b || a == "[*]")
+    mark.iter()
+        .zip(leaf)
+        .all(|(a, b)| a == b || a.as_ref() == "[*]")
 }
 
 fn atom_prefix_matches(mark: &Atom, value: &Atom) -> bool {
@@ -1065,8 +975,8 @@ const MAX_FIXPOINT_ROUNDS: usize = 16;
 
 fn symbol_label(sym: &Sym) -> String {
     sym.name
-        .clone()
-        .unwrap_or_else(|| format!("symbol#{}", sym.num))
+        .as_deref()
+        .map_or_else(|| format!("symbol#{}", sym.num), str::to_owned)
 }
 
 fn constructor_projection(sym: &Sym) -> String {
@@ -1225,12 +1135,13 @@ fn eval_index_term_with_budget(
         | Term::IsSome(value)
         | Term::Cast(_, value) => child(value, env, budget).transformed(),
         Term::NthTuple(index, value) => {
-            child(value, env, budget).project(&format!("[{index}]"), limit)
+            child(value, env, budget).project(format!("[{index}]"), limit)
         }
-        Term::StructMember(value, field) | Term::RecordMember(value, field) => {
-            child(value, env, budget).project(&field.0, limit)
+        Term::StructMember(value, field)
+        | Term::RecordMember(value, field)
+        | Term::MemberShift(value, _, field) => {
+            child(value, env, budget).project(field.0.clone(), limit)
         }
-        Term::MemberShift(value, _, field) => child(value, env, budget).project(&field.0, limit),
         Term::Head(value) => child(value, env, budget).project("head", limit),
         Term::Tail(value) => child(value, env, budget).project("tail", limit),
         Term::MapConst(_, value) => Flow::field("[*]", child(value, env, budget)),
@@ -1247,10 +1158,8 @@ fn eval_index_term_with_budget(
         } => Flow::union([child(left, env, budget), child(right, env, budget)]).transformed(),
         Term::Cons(head, tail) => {
             let mut out = Flow::default();
-            out.fields.insert("head".into(), child(head, env, budget));
-            out.fields.insert("tail".into(), child(tail, env, budget));
-            out.authoritative_fields
-                .extend(["head".into(), "tail".into()]);
+            out.set_field("head", child(head, env, budget));
+            out.set_field("tail", child(tail, env, budget));
             out
         }
         Term::ArrayShift { base, index, .. } => Flow::union([
@@ -1270,28 +1179,21 @@ fn eval_index_term_with_budget(
         Term::Tuple(values) => {
             let mut out = Flow::default();
             for (index, value) in values.iter().enumerate() {
-                let field = format!("[{index}]");
-                out.fields.insert(field.clone(), child(value, env, budget));
-                out.authoritative_fields.insert(field);
+                out.set_field(format!("[{index}]"), child(value, env, budget));
             }
             out
         }
         Term::Struct(_, fields) | Term::Record(fields) => {
             let mut out = Flow::default();
             for (field, value) in fields {
-                out.fields
-                    .insert(field.0.clone(), child(value, env, budget));
-                out.authoritative_fields.insert(field.0.clone());
+                out.set_field(field.0.clone(), child(value, env, budget));
             }
             out
         }
         Term::Constructor(constructor, fields) => {
             let mut variant = Flow::default();
             for (field, value) in fields {
-                variant
-                    .fields
-                    .insert(field.0.clone(), child(value, env, budget));
-                variant.authoritative_fields.insert(field.0.clone());
+                variant.set_field(field.0.clone(), child(value, env, budget));
             }
             Flow::field(constructor_projection(constructor), variant)
         }
@@ -1306,9 +1208,7 @@ fn eval_index_term_with_budget(
             value,
         } => {
             let mut out = child(target, env, budget);
-            out.fields
-                .insert(member.0.clone(), child(value, env, budget));
-            out.authoritative_fields.insert(member.0.clone());
+            out.set_field(member.0.clone(), child(value, env, budget));
             out
         }
         Term::MapSet(map, key, value) => {
@@ -1317,8 +1217,7 @@ fn eval_index_term_with_budget(
             let value = child(value, env, budget);
             let wildcard =
                 Flow::alternatives([existing, value]).with_control(&child(key, env, budget));
-            out.fields.insert("[*]".into(), wildcard);
-            out.authoritative_fields.insert("[*]".into());
+            out.set_field("[*]", wildcard);
             out
         }
         Term::EachI { var, body, .. } | Term::MapDef(var, body) => {
@@ -1430,12 +1329,12 @@ fn match_pattern_against_known_flow(pattern: &Pattern, value: &Flow, limit: usiz
                 return PatternMatch::Mismatches;
             }
 
-            let variant = value.project(&expected, limit);
+            let variant = value.project(expected, limit);
             let mut result = PatternMatch::Matches;
             for (field, pattern) in fields {
                 match match_pattern_against_known_flow(
                     pattern,
-                    &variant.project(&field.0, limit),
+                    &variant.project(field.0.clone(), limit),
                     limit,
                 ) {
                     PatternMatch::Mismatches => return PatternMatch::Mismatches,
@@ -1480,9 +1379,14 @@ fn bind_pattern(pattern: &Pattern, value: &Flow, env: &mut Env, limit: usize) {
         }
         PatternKind::Wild => {}
         PatternKind::Constructor(constructor, fields) => {
-            let variant = value.project(&constructor_projection(constructor), limit);
+            let variant = value.project(constructor_projection(constructor), limit);
             for (field, pattern) in fields {
-                bind_pattern(pattern, &variant.project(&field.0, limit), env, limit);
+                bind_pattern(
+                    pattern,
+                    &variant.project(field.0.clone(), limit),
+                    env,
+                    limit,
+                );
             }
         }
     }
@@ -1619,7 +1523,7 @@ fn recursive_logical_names(module: &SpecModule) -> BTreeSet<Sym> {
                 .map_or_else(Vec::new, |body| logical_callees(body.term()))
         });
     }
-    crate::spec::convert::def::self_reaching(&graph)
+    CallGraph::new(&graph).recursive_names().cloned().collect()
 }
 
 fn truth_of(term: &IndexTerm, logical: &BTreeMap<Sym, LogicalSummary>) -> Truth {
@@ -2848,7 +2752,7 @@ fn collect_static_value_paths(
         BaseType::Tuple(fields) => {
             let mut complete = true;
             for (index, field_bt) in fields.iter().enumerate() {
-                prefix.push(format!("[{index}]"));
+                prefix.push(format!("[{index}]").into());
                 complete &= collect_static_value_paths(field_bt, prefix, out, remaining - 1);
                 prefix.pop();
             }
@@ -5265,7 +5169,7 @@ impl<'a> FunctionAnalysis<'a> {
     fn note_unknown_limitation(
         &mut self,
         key: SubjectKey,
-        projection: &[String],
+        projection: &[Arc<str>],
         location: &IrLocation,
     ) {
         self.limitations.insert(AnalysisLimitation {
@@ -5886,13 +5790,13 @@ fn request_has_content(request: &Request, bt: &BaseType) -> bool {
     }
 }
 
-fn with_projection(subject: &Subject, projection: &[String]) -> Subject {
+fn with_projection(subject: &Subject, projection: &[Arc<str>]) -> Subject {
     let mut subject = subject.clone();
-    subject.projection = projection.to_vec();
+    subject.projection = projection.iter().map(ToString::to_string).collect();
     subject
 }
 
-fn projection_label(path: &[String]) -> String {
+fn projection_label(path: &[Arc<str>]) -> String {
     if path.is_empty() {
         return "<whole value>".into();
     }
@@ -5965,7 +5869,7 @@ fn projection_shape(bt: &BaseType, module: &SpecModule, limit: usize) -> Project
                     shape.known.insert(path.clone());
                 }
                 for (index, bt) in fields.iter().enumerate() {
-                    path.push(format!("[{index}]"));
+                    path.push(format!("[{index}]").into());
                     walk(bt, module, limit, path, stack, shape);
                     path.pop();
                 }
@@ -5990,7 +5894,7 @@ fn projection_shape(bt: &BaseType, module: &SpecModule, limit: usize) -> Project
                     shape.known.insert(path.clone());
                 }
                 for field in &definition.fields {
-                    path.push(field.name.clone());
+                    path.push(Arc::from(field.name.as_str()));
                     if let Some(bt) = ctype_base_type(&field.ty, module) {
                         walk(&bt, module, limit, path, stack, shape);
                     } else {
@@ -6016,7 +5920,7 @@ fn projection_shape(bt: &BaseType, module: &SpecModule, limit: usize) -> Project
                     shape.unknown.insert(path.clone());
                 }
                 for constructor in &datatype.constructors {
-                    path.push(constructor_projection(&constructor.name));
+                    path.push(constructor_projection(&constructor.name).into());
                     if constructor.params.is_empty() {
                         shape.known.insert(path.clone());
                     }

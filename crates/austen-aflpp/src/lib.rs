@@ -133,6 +133,7 @@ impl Fuzzer for AflPlusPlus {
             transport: Transport::SharedMemory,
             austen_coverage: true,
             blind: true,
+            exit_fast: false,
         }
     }
 

@@ -1,4 +1,5 @@
-use crate::gen_dsl::lang::gen_module::{call_graph_of, transitive_closure};
+use crate::gen_dsl::lang::call_graph::CallGraph;
+use crate::gen_dsl::lang::gen_module::call_graph_of;
 use crate::gen_dsl::{GenDef, GenTerm, GenTermKind, Sym, SymMap};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,25 +53,30 @@ pub struct ChoiceEffects {
 
 impl ChoiceEffects {
     pub fn analyze(defs: &[(Sym, GenDef)]) -> Self {
-        let reach = transitive_closure(&call_graph_of(defs));
-        let mut direct = SymMap::new();
+        let edges = call_graph_of(defs);
+        let calls = CallGraph::new(&edges);
+        let mut effects = Self::default();
         for (name, def) in defs {
             let mut bits = EffectBits::default();
             scan(&def.body, &mut bits, &mut |_| EffectBits::default());
-            direct.insert(name.clone(), bits);
+            effects.defs.insert(name.clone(), bits);
         }
 
-        let summaries = direct
-            .iter()
-            .map(|(name, own)| {
-                let mut bits = *own;
-                for callee in &reach[name] {
-                    bits.join(direct.get(callee).copied().unwrap_or(EffectBits::ALL));
+        for members in calls.callee_first_components() {
+            let mut bits = EffectBits::default();
+            for &member in members {
+                bits.join(effects.definition(member));
+                for callee in edges.get(member).into_iter().flatten() {
+                    bits.join(effects.definition(callee));
                 }
-                (name.clone(), bits)
-            })
-            .collect();
-        Self { defs: summaries }
+            }
+            for &member in members {
+                if let Some(summary) = effects.defs.get_mut(member) {
+                    *summary = bits;
+                }
+            }
+        }
+        effects
     }
 
     pub fn definition(&self, fsym: &Sym) -> EffectBits {

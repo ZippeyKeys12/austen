@@ -8,21 +8,21 @@ use std::collections::HashMap;
 use austen_lib::gen_dsl::{
     BaseType, BinOp, Const, Env, Evaluator, GenFailure, GenModule, GenTerm, GenTermKind, Incoming,
     IndexTerm, LogicalConstraint, MapDomainError, MarkedHeap, PrimitiveContext, PrimitiveDraw,
-    PrimitiveGenerator, RejectReason, Rng, Sctype, Substitution, Sym, SymGen, SymSet, Term,
-    TestCaseSize, Value, eval_in,
+    PrimitiveGenerator, RejectReason, Rng, Substitution, Sym, SymGen, SymMap, SymSet,
+    SymbolicMapBounds, Term, TestCaseSize, Value, WriteSpans, eval_in, symbolic_map_domain,
 };
 
 use crate::map_plan::{MapPlan, bool_binop, negate};
+use array::array_body;
 
+mod array;
+mod ownership;
 mod skew;
 pub(crate) use skew::Precheck;
 
-fn size_literal(size: i128) -> IndexTerm {
-    IndexTerm::num_lit(
-        num_bigint::BigInt::from(size),
-        &austen_lib::gen_dsl::uintptr_bt(),
-    )
-    .expect("a size value fits the size arguments' base type")
+fn word(n: impl Into<num_bigint::BigInt>) -> IndexTerm {
+    IndexTerm::num_lit(n.into(), &austen_lib::gen_dsl::uintptr_bt())
+        .expect("literal fits uintptr_t")
 }
 
 #[derive(Debug, Clone)]
@@ -40,12 +40,34 @@ pub struct ResourceClaim {
     pub tail_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum PathFact {
+    Definition { sym: Sym, value: IndexTerm },
+    Let { sym: Sym, value: IndexTerm },
+    Assertion(LogicalConstraint),
+}
+
+impl PathFact {
+    pub fn free_vars_bts(&self) -> SymMap<BaseType> {
+        match self {
+            Self::Definition { sym, value } => {
+                let mut vars = value.free_vars_bts();
+                vars.insert(sym.clone(), value.bt.clone());
+                vars
+            }
+            Self::Let { value, .. } => value.free_vars_bts(),
+            Self::Assertion(constraint) => constraint.free_vars_bts(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SymbolicPath {
     pub defaults: austen_lib::gen_dsl::DefaultChoices,
     pub size: u64,
     pub draws: Vec<DrawVar>,
-    pub constraints: Vec<LogicalConstraint>,
+    pub facts: Vec<PathFact>,
+    pub instantiated_quantifier: bool,
     pub pins: Vec<IndexTerm>,
     pub resources: Vec<ResourceClaim>,
     pub sites: PathSites,
@@ -54,7 +76,7 @@ pub struct SymbolicPath {
 #[derive(Debug, Clone, Default)]
 pub struct PathSites {
     pub draws: Vec<Option<austen_lib::gen_dsl::SiteId>>,
-    pub constraints: Vec<Option<austen_lib::gen_dsl::SiteId>>,
+    pub facts: Vec<Option<austen_lib::gen_dsl::SiteId>>,
     pub pins: Vec<Option<austen_lib::gen_dsl::SiteId>>,
     pub resources: Vec<Option<austen_lib::gen_dsl::SiteId>>,
 }
@@ -62,46 +84,75 @@ pub struct PathSites {
 #[derive(Debug, Clone, Copy)]
 struct Mark {
     draws: usize,
-    constraints: usize,
+    facts: usize,
+    instantiated_quantifier: bool,
     pins: usize,
     resources: usize,
 }
 
 impl SymbolicPath {
-    pub fn default_types(&self, module: &GenModule) -> std::collections::BTreeSet<BaseType> {
-        let mut types = std::collections::BTreeSet::new();
-        let mut visit = |term: &IndexTerm| {
-            types.extend(austen_lib::gen_dsl::smt::input_default_types(
-                term,
-                &module.functions,
-            ));
-        };
-        for constraint in &self.constraints {
-            match constraint {
-                LogicalConstraint::T(term) => visit(term),
-                LogicalConstraint::Forall {
-                    permission, body, ..
-                } => {
-                    visit(permission);
-                    visit(body);
-                }
+    pub(crate) fn sited_facts(
+        &self,
+    ) -> impl Iterator<Item = (&PathFact, Option<&austen_lib::gen_dsl::SiteId>)> {
+        self.facts
+            .iter()
+            .enumerate()
+            .map(|(i, fact)| (fact, self.sites.facts.get(i).and_then(Option::as_ref)))
+    }
+
+    pub(crate) fn definitions(&self) -> impl Iterator<Item = (&Sym, &IndexTerm)> {
+        self.facts.iter().filter_map(|fact| match fact {
+            PathFact::Definition { sym, value } | PathFact::Let { sym, value } => {
+                Some((sym, value))
             }
-        }
-        for term in &self.pins {
-            visit(term);
-        }
-        for resource in &self.resources {
-            visit(&resource.active);
-            visit(&resource.first_addr);
-            visit(&resource.last_addr);
-        }
-        types
+            PathFact::Assertion(_) => None,
+        })
+    }
+
+    fn solver_terms(&self) -> impl Iterator<Item = &IndexTerm> {
+        let facts = self.facts.iter().flat_map(|fact| match fact {
+            PathFact::Definition { value, .. } | PathFact::Let { value, .. } => [Some(value), None],
+            PathFact::Assertion(LogicalConstraint::T(term)) => [Some(term), None],
+            PathFact::Assertion(LogicalConstraint::Forall {
+                permission, body, ..
+            }) => [Some(permission), Some(body)],
+        });
+        let resources = self
+            .resources
+            .iter()
+            .flat_map(|r| [&r.active, &r.first_addr, &r.last_addr]);
+        facts.flatten().chain(&self.pins).chain(resources)
+    }
+
+    pub fn default_types(&self, module: &GenModule) -> std::collections::BTreeSet<BaseType> {
+        self.solver_terms()
+            .flat_map(|term| austen_lib::gen_dsl::smt::input_default_types(term, &module.functions))
+            .collect()
+    }
+
+    fn elide_unused_maps(&mut self) {
+        let used: SymSet = self.solver_terms().flat_map(IndexTerm::free_vars).collect();
+        let sites = std::mem::take(&mut self.sites.facts);
+        debug_assert_eq!(
+            sites.len(),
+            self.facts.len(),
+            "gather records one site per fact"
+        );
+        (self.facts, self.sites.facts) = std::mem::take(&mut self.facts)
+            .into_iter()
+            .zip(sites)
+            .filter(|(fact, _)| {
+                !matches!(fact, PathFact::Definition { sym, value }
+                    if matches!(value.bt, BaseType::Map(_, _)) && !used.contains(sym))
+            })
+            .unzip();
     }
 
     fn mark(&self) -> Mark {
         Mark {
             draws: self.draws.len(),
-            constraints: self.constraints.len(),
+            facts: self.facts.len(),
+            instantiated_quantifier: self.instantiated_quantifier,
             pins: self.pins.len(),
             resources: self.resources.len(),
         }
@@ -109,17 +160,19 @@ impl SymbolicPath {
 
     fn rewind(&mut self, mark: Mark) {
         self.draws.truncate(mark.draws);
-        self.constraints.truncate(mark.constraints);
+        self.facts.truncate(mark.facts);
+        self.instantiated_quantifier = mark.instantiated_quantifier;
         self.pins.truncate(mark.pins);
         self.resources.truncate(mark.resources);
         self.sites.draws.truncate(mark.draws);
-        self.sites.constraints.truncate(mark.constraints);
+        self.sites.facts.truncate(mark.facts);
         self.sites.pins.truncate(mark.pins);
         self.sites.resources.truncate(mark.resources);
     }
 }
 
 pub enum Stop {
+    Interrupted,
     Reject(RejectReason),
     Hard(GenFailure),
 }
@@ -204,118 +257,6 @@ struct MapElement {
     value: Option<Dual>,
 }
 
-struct ArrayBody<'a> {
-    draw_term: &'a GenTerm,
-    asgn_term: &'a GenTerm,
-    draw_bt: &'a BaseType,
-    addr: &'a IndexTerm,
-    ct: &'a Sctype,
-}
-
-fn array_body<'a>(
-    map_var: &Sym,
-    map_var_bt: &BaseType,
-    mut body: &'a GenTerm,
-) -> Option<ArrayBody<'a>> {
-    while let GenTermKind::Scope { body: inner, .. } = &body.term {
-        body = inner;
-    }
-    let GenTermKind::LetStar {
-        var: draw,
-        value,
-        rest,
-    } = &body.term
-    else {
-        return None;
-    };
-    if !matches!(value.term, GenTermKind::Arbitrary) || value.bt != body.bt {
-        return None;
-    }
-
-    let mut assignment = None;
-    if !array_tail(rest, draw, &mut assignment) {
-        return None;
-    }
-    let (asgn_term, addr, ct) = assignment?;
-    let Term::ArrayShift {
-        base,
-        ct: shifted_ct,
-        index,
-    } = &addr.term
-    else {
-        return None;
-    };
-    if shifted_ct != ct || !is_map_index(index, map_var, map_var_bt) {
-        return None;
-    }
-    let free = base.free_vars();
-    if free.contains(map_var) || free.contains(draw) {
-        return None;
-    }
-    Some(ArrayBody {
-        draw_term: value,
-        asgn_term,
-        draw_bt: &value.bt,
-        addr,
-        ct,
-    })
-}
-
-fn array_tail<'a>(
-    term: &'a GenTerm,
-    draw: &Sym,
-    assignment: &mut Option<(&'a GenTerm, &'a IndexTerm, &'a Sctype)>,
-) -> bool {
-    match &term.term {
-        GenTermKind::Asgn {
-            addr,
-            ct,
-            value,
-            rest,
-        } if value.as_sym() == Some(draw) && assignment.is_none() => {
-            *assignment = Some((term, addr, ct));
-            array_tail(rest, draw, assignment)
-        }
-        GenTermKind::LetStar { value, rest, .. } if recording_only(value, draw) => {
-            array_tail(rest, draw, assignment)
-        }
-        GenTermKind::WriteChoice { value, rest, .. } if value.as_sym() == Some(draw) => {
-            array_tail(rest, draw, assignment)
-        }
-        GenTermKind::Scope { body, .. } => array_tail(body, draw, assignment),
-        GenTermKind::Return(value) => value.as_sym() == Some(draw) && assignment.is_some(),
-        _ => false,
-    }
-}
-
-fn recording_only(term: &GenTerm, draw: &Sym) -> bool {
-    match &term.term {
-        GenTermKind::Return(value) => matches!(value.term, Term::Const(Const::Unit)),
-        GenTermKind::WriteChoice { value, rest, .. } => {
-            value.as_sym() == Some(draw) && recording_only(rest, draw)
-        }
-        GenTermKind::Scope { body, .. } => recording_only(body, draw),
-        GenTermKind::LetStar { value, rest, .. } => {
-            recording_only(value, draw) && recording_only(rest, draw)
-        }
-        _ => false,
-    }
-}
-
-fn is_map_index(term: &IndexTerm, var: &Sym, var_bt: &BaseType) -> bool {
-    match &term.term {
-        Term::Sym(sym) => sym == var && *var_bt == austen_lib::gen_dsl::uintptr_bt(),
-        Term::Cast(target, inner)
-            if *target == austen_lib::gen_dsl::uintptr_bt()
-                && inner.bt == *var_bt
-                && matches!(var_bt, BaseType::Bits(_, width) if *width <= 64) =>
-        {
-            matches!(&inner.term, Term::Sym(sym) if sym == var)
-        }
-        _ => false,
-    }
-}
-
 fn map_dual(key_bt: &BaseType, elem_bt: &BaseType, elements: Vec<MapElement>) -> Option<Dual> {
     let map_bt = BaseType::make_map(key_bt.clone(), elem_bt.clone());
     let default = IndexTerm {
@@ -351,12 +292,82 @@ fn map_dual(key_bt: &BaseType, elem_bt: &BaseType, elements: Vec<MapElement>) ->
     })
 }
 
+struct BoundedMap {
+    bounds: SymbolicMapBounds,
+    keys: Vec<IndexTerm>,
+}
+
+impl BoundedMap {
+    fn instantiate(
+        &self,
+        var: &Sym,
+        permission: &IndexTerm,
+        body: &IndexTerm,
+        map_definitions: &[(Sym, usize)],
+        facts: &[PathFact],
+    ) -> Vec<IndexTerm> {
+        self.keys
+            .iter()
+            .map(|key| {
+                let subst = Substitution::from([(var.clone(), key.clone())]);
+                let guard = permission.subst(&subst);
+                let body = body.subst(&subst).map_post(&mut |term| {
+                    active_map_value(&term, &guard, map_definitions, facts).unwrap_or(term)
+                });
+                implies(guard, body)
+            })
+            .collect()
+    }
+}
+
+fn active_map_value(
+    term: &IndexTerm,
+    guard: &IndexTerm,
+    map_definitions: &[(Sym, usize)],
+    facts: &[PathFact],
+) -> Option<IndexTerm> {
+    let Term::MapGet(map, key) = &term.term else {
+        return None;
+    };
+    let Term::Const(Const::Z(key)) = &key.term else {
+        return None;
+    };
+    let Term::Sym(map) = &map.term else {
+        return None;
+    };
+    let index = map_definitions
+        .binary_search_by(|(sym, _)| sym.cmp(map))
+        .ok()?;
+    let PathFact::Definition { value, .. } = &facts[map_definitions[index].1] else {
+        unreachable!("gather indexes only map definitions")
+    };
+    let mut definition = value;
+    while let Term::MapSet(previous, stored_key, value) = &definition.term {
+        let Term::Const(Const::Z(stored_key)) = &stored_key.term else {
+            return None;
+        };
+        if stored_key == key {
+            let Term::Ite(active, value, _) = &value.term else {
+                return None;
+            };
+            return (**active == *guard && value.bt == term.bt).then(|| *value.clone());
+        }
+        definition = previous;
+    }
+    None
+}
+
 pub struct Setup<'a> {
     pub term: &'a GenTerm,
     pub ctx: &'a GenModule,
     pub incoming: &'a Incoming,
     pub max_array_length: usize,
     pub deadline: Option<std::time::Instant>,
+}
+
+pub(crate) struct Request<'a, 'e> {
+    pub evaluator: &'a Evaluator<'e>,
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 pub struct Gather<'a, 'e, R> {
@@ -366,13 +377,17 @@ pub struct Gather<'a, 'e, R> {
     skew_heap: MarkedHeap,
     syms: SymGen,
     active: IndexTerm,
+    write_spans: &'a WriteSpans,
     steps: u64,
     out: SymbolicPath,
+    bounded_maps: Vec<BoundedMap>,
+    map_definitions: Vec<(Sym, usize)>,
     skew_check: skew::SkewCheck,
     demand: ValueDemand,
     site_index: &'a austen_lib::gen_dsl::SiteIndex,
     current_site: Option<&'a austen_lib::gen_dsl::SiteId>,
     evaluator: &'a Evaluator<'e>,
+    stop: &'a dyn Fn() -> bool,
 }
 
 pub const MAX_GATHER_STEPS: u64 = 1 << 20;
@@ -384,9 +399,11 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         sym_seed: u64,
         rng: &mut R,
         site_index: &austen_lib::gen_dsl::SiteIndex,
-        evaluator: &Evaluator<'_>,
+        write_spans: &WriteSpans,
+        Request { evaluator, stop }: Request<'_, '_>,
     ) -> Result<(SymbolicPath, Precheck), Stop> {
         let mut gather = Gather {
+            stop,
             rng,
             setup,
             site_index,
@@ -395,11 +412,14 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
             skew_heap: MarkedHeap::with_base(setup.incoming.heap().base),
             syms: SymGen::starting_at(sym_seed),
             active: IndexTerm::boolean(true),
+            write_spans,
             steps: 0,
             out: SymbolicPath {
                 size: size.get(),
                 ..SymbolicPath::default()
             },
+            bounded_maps: Vec::new(),
+            map_definitions: Vec::new(),
             skew_check: skew::SkewCheck::default(),
             demand: ValueDemand::default(),
             evaluator,
@@ -422,11 +442,16 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
                 },
             );
         }
-        let result = gather.walk_root(setup.term, &mut sampled, &mut symbolic);
+        let result = gather
+            .walk_root(setup.term, &mut sampled, &mut symbolic)
+            .map(|spec| gather.check_source_ownership(spec));
         if let Some(error) = evaluator.default_error() {
             return Err(Stop::Hard(error.into()));
         }
         result?;
+        if gather.out.instantiated_quantifier {
+            gather.out.elide_unused_maps();
+        }
         for ty in gather.out.default_types(setup.ctx) {
             evaluator
                 .resolve_default(&ty)
@@ -441,9 +466,9 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         term: &'a GenTerm,
         sampled: &mut Env,
         symbolic: &mut Substitution,
-    ) -> Result<Option<Dual>, Stop> {
+    ) -> Result<bool, Stop> {
         let GenTermKind::Call { fsym, args } = &term.term else {
-            return self.walk(0, term, sampled, symbolic);
+            return self.walk(0, term, sampled, symbolic).map(|_| false);
         };
         let def = self
             .setup
@@ -453,9 +478,7 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         let mut callee_sampled = Env::new();
         let mut callee_symbolic = Substitution::new();
         for ((param, _), arg) in def.iargs.iter().zip(args) {
-            let Some(value) = self.evaluator.eval(arg, sampled) else {
-                return Err(Stop::Reject(RejectReason::CallArg));
-            };
+            let value = self.eval_call_arg(arg, sampled)?;
             callee_sampled.insert(param, value.clone());
             let symbolic_arg = self.call_argument(
                 arg,
@@ -468,7 +491,36 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         if spent_rec_size(def, &callee_sampled) {
             return Err(Stop::Reject(RejectReason::RecursionBudget));
         }
-        self.walk(0, &def.body, &mut callee_sampled, &mut callee_symbolic)
+        self.walk(0, &def.body, &mut callee_sampled, &mut callee_symbolic)?;
+        Ok(def.spec)
+    }
+
+    fn check_source_ownership(&mut self, spec: bool) {
+        for (i, fact) in ownership::facts(
+            &self.out,
+            self.setup.incoming.heap(),
+            self.write_spans.regions(),
+            spec,
+            &mut self.syms,
+        ) {
+            match &fact {
+                PathFact::Let { sym, value } => {
+                    self.skew_check.define(sym, value, self.evaluator);
+                }
+                PathFact::Definition { .. } => {
+                    unreachable!("ownership only emits expression aliases")
+                }
+                PathFact::Assertion(c) => {
+                    self.skew_check
+                        .constraint_with_evaluator(c, self.setup.ctx, self.evaluator)
+                }
+            }
+            self.out.facts.push(fact);
+            self.out
+                .sites
+                .facts
+                .push(self.out.sites.resources[i].clone());
+        }
     }
 
     fn walk(
@@ -529,7 +581,7 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
             })),
 
             GenTermKind::Assert { constraint, rest } => {
-                self.push_constraint(constraint.subst(symbolic));
+                self.push_constraint(constraint.subst(symbolic))?;
                 self.walk(depth, rest, sampled, symbolic)
             }
 
@@ -566,7 +618,31 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         }
     }
 
-    fn push_constraint(&mut self, constraint: LogicalConstraint) {
+    fn push_constraint(&mut self, constraint: LogicalConstraint) -> Result<(), Stop> {
+        let instances = if !self.bounded_maps.is_empty()
+            && let LogicalConstraint::Forall {
+                var: (var, BaseType::Integer),
+                permission,
+                body,
+            } = &constraint
+            && let Ok(domain) = symbolic_map_domain(permission, var, &BaseType::Integer)
+            && domain.exact
+            && let Some(index) = self
+                .bounded_maps
+                .iter()
+                .rposition(|map| map.bounds == domain.bounds)
+        {
+            self.charge_steps(self.bounded_maps[index].keys.len())?;
+            Some(self.bounded_maps[index].instantiate(
+                var,
+                permission,
+                body,
+                &self.map_definitions,
+                &self.out.facts,
+            ))
+        } else {
+            None
+        };
         let constraint = match constraint {
             LogicalConstraint::T(body) => LogicalConstraint::T(implies(self.active.clone(), body)),
             LogicalConstraint::Forall {
@@ -579,19 +655,28 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
                 body,
             },
         };
-        self.out.sites.constraints.push(self.current_site.cloned());
         self.skew_check
             .constraint_with_evaluator(&constraint, self.setup.ctx, self.evaluator);
-        self.out.constraints.push(constraint);
+        if let Some(instances) = instances {
+            self.out.instantiated_quantifier = true;
+            for instance in instances {
+                let guarded = implies(self.active.clone(), instance);
+                self.record_constraint(LogicalConstraint::T(guarded));
+            }
+        } else {
+            self.record_constraint(constraint);
+        }
+        Ok(())
+    }
+
+    fn record_constraint(&mut self, constraint: LogicalConstraint) {
+        self.out.sites.facts.push(self.current_site.cloned());
+        self.out.facts.push(PathFact::Assertion(constraint));
     }
 
     fn push_resource(&mut self, claim: ResourceClaim) {
-        self.skew_check.resource_with_evaluator(
-            &claim,
-            self.setup.ctx,
-            self.setup.incoming,
-            self.evaluator,
-        );
+        self.skew_check
+            .resource_with_evaluator(&claim, self.write_spans, self.evaluator);
         self.out.resources.push(claim);
     }
 
@@ -604,12 +689,22 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         }
         let sym = self.syms.fresh("darcy-let");
         self.skew_check.bind(&sym, sampled);
-        let named = IndexTerm::sym(sym, term.bt.clone());
-        self.out.sites.constraints.push(self.current_site.cloned());
+        let named = IndexTerm::sym(sym.clone(), term.bt.clone());
+        if matches!(term.bt, BaseType::Map(_, _)) {
+            self.map_definitions
+                .push((sym.clone(), self.out.facts.len()));
+        }
+        self.out.sites.facts.push(self.current_site.cloned());
         self.out
-            .constraints
-            .push(LogicalConstraint::T(IndexTerm::eq(named.clone(), term)));
+            .facts
+            .push(PathFact::Definition { sym, value: term });
         named
+    }
+
+    fn eval_call_arg(&self, arg: &IndexTerm, sampled: &Env) -> Result<Value, Stop> {
+        self.evaluator
+            .eval(arg, sampled)
+            .ok_or(Stop::Reject(RejectReason::CallArg))
     }
 
     fn call_argument(
@@ -624,7 +719,7 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
             && austen_lib::gen_dsl::smt::input_default_types(&arg, &self.setup.ctx.functions)
                 .is_empty()
         {
-            size_literal(
+            word(
                 value
                     .as_int()
                     .expect("a size argument evaluates to an integer"),
@@ -698,11 +793,15 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
             }
         };
         let mark = self.out.mark();
+        let bounded_maps_mark = self.bounded_maps.len();
+        let map_definitions_mark = self.map_definitions.len();
         let skew_mark = self.skew_check.mark();
         let (pin, body) = pick(first);
         match self.arm(depth, pin, body, sampled, symbolic) {
             Err(Stop::Reject(RejectReason::RecursionBudget | RejectReason::CallDepth)) => {
                 self.out.rewind(mark);
+                self.bounded_maps.truncate(bounded_maps_mark);
+                self.map_definitions.truncate(map_definitions_mark);
                 self.skew_check.rewind(skew_mark);
                 let (pin, body) = pick(!first);
                 self.arm(depth, pin, body, sampled, symbolic)
@@ -745,9 +844,7 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         let mut callee_sampled = Env::new();
         let mut callee_symbolic = Substitution::new();
         for ((param, _), arg) in def.iargs.iter().zip(args) {
-            let Some(value) = self.evaluator.eval(arg, sampled) else {
-                return Err(Stop::Reject(RejectReason::CallArg));
-            };
+            let value = self.eval_call_arg(arg, sampled)?;
             callee_sampled.insert(param, value.clone());
             let symbolic_arg = self.call_argument(
                 arg,
@@ -785,10 +882,20 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         .map_err(map_plan_stop)?;
         self.push_constraint(LogicalConstraint::T(
             plan.length_constraint().subst(symbolic),
-        ));
+        ))?;
+        if self.active.is_true()
+            && let Some((bounds, keys)) = plan.integer_quantifier_pool(self.setup.max_array_length)
+        {
+            let bounds = SymbolicMapBounds {
+                lower: bounds.lower.subst(symbolic),
+                upper: bounds.upper.subst(symbolic),
+                ..bounds.clone()
+            };
+            self.bounded_maps.push(BoundedMap { bounds, keys });
+        }
 
         if plan.is_contiguous()
-            && let Some(array) = array_body(var, var_bt, body)
+            && let Some(array) = array_body(var, var_bt, body, self.setup.ctx, symbolic, depth)
         {
             let Some(bytes) = array.ct.byte_size_in(&self.setup.ctx.structs) else {
                 return Err(Stop::Hard(GenFailure::UnsizedCtype {
@@ -804,10 +911,11 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
                     .sites
                     .resources
                     .push(self.site_index.get(array.asgn_term).cloned());
+                let (first_addr, last_addr) = array.endpoints(plan.lower(), plan.upper(), symbolic);
                 let claim = ResourceClaim {
                     active: and(self.active.clone(), plan.nonempty().subst(symbolic)),
-                    first_addr: subst_at(array.addr, var, plan.lower().subst(symbolic), symbolic),
-                    last_addr: subst_at(array.addr, var, plan.upper().subst(symbolic), symbolic),
+                    first_addr,
+                    last_addr,
                     tail_bytes: bytes,
                 };
                 self.push_resource(claim);
@@ -815,12 +923,27 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
                 self.charge_steps(plan.candidate_count())?;
                 let mut elements = Vec::new();
                 for offset in 0..plan.candidate_count() {
-                    let value =
-                        self.at_site(array.draw_term, |this| this.arbitrary(array.draw_bt))?;
-                    if value.is_some() {
-                        let candidate =
-                            self.map_candidate(&plan, perm, var, offset, sampled, symbolic)?;
-                        elements.push(MapElement { value, ..candidate });
+                    if (self.stop)() {
+                        return Err(Stop::Interrupted);
+                    }
+                    let key = match array.call_args {
+                        Some(args) => {
+                            let key = self.map_key(&plan, perm, var, offset, sampled)?;
+                            sampled.scoped(var, index_scalar(var_bt, key.sampled_key), |env| {
+                                args.iter()
+                                    .try_for_each(|arg| self.eval_call_arg(arg, env).map(drop))
+                            })?;
+                            Some(key)
+                        }
+                        None => None,
+                    };
+                    let value = self.at_site(array.draw, |this| this.arbitrary(&array.draw.bt))?;
+                    if let Some(value) = value {
+                        let key = match key {
+                            Some(key) => key,
+                            None => self.map_key(&plan, perm, var, offset, sampled)?,
+                        };
+                        elements.push(key.element(symbolic, Some(array.result(value))));
                     }
                 }
                 return Ok(self
@@ -860,6 +983,9 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
     }
 
     fn charge_steps(&mut self, additional: usize) -> Result<(), Stop> {
+        if (self.stop)() {
+            return Err(Stop::Interrupted);
+        }
         if self
             .setup
             .deadline
@@ -887,26 +1013,57 @@ impl<'a, 'e, R: Rng> Gather<'a, 'e, R> {
         sampled: &Env,
         symbolic: &Substitution,
     ) -> Result<MapElement, Stop> {
-        let source_key = plan.candidate(offset).map_err(map_plan_stop)?;
+        Ok(self
+            .map_key(plan, permission, var, offset, sampled)?
+            .element(symbolic, None))
+    }
+
+    fn map_key(
+        &self,
+        plan: &MapPlan,
+        permission: &IndexTerm,
+        var: &Sym,
+        offset: usize,
+        sampled: &Env,
+    ) -> Result<MapKey, Stop> {
+        let (source_key, source_permission) = plan
+            .candidate_at(offset, permission, var)
+            .map_err(map_plan_stop)?;
         let sampled_key = self
             .evaluator
             .eval(&source_key, sampled)
             .and_then(|value| value.as_int())
             .ok_or(Stop::Reject(RejectReason::MapBound))?;
-        let source_permission = MapPlan::permission_at(permission, var, source_key.clone());
         let sampled_active = self
             .evaluator
             .eval(&source_permission, sampled)
             .and_then(|value| value.as_bool())
             .ok_or(Stop::Reject(RejectReason::MapBound))?;
-        let membership = source_permission.subst(symbolic);
-        Ok(MapElement {
+        Ok(MapKey {
+            source_key,
+            source_permission,
             sampled_key,
-            symbolic_key: source_key.subst(symbolic),
             sampled_active,
-            membership,
-            value: None,
         })
+    }
+}
+
+struct MapKey {
+    source_key: IndexTerm,
+    source_permission: IndexTerm,
+    sampled_key: i128,
+    sampled_active: bool,
+}
+
+impl MapKey {
+    fn element(self, symbolic: &Substitution, value: Option<Dual>) -> MapElement {
+        MapElement {
+            sampled_key: self.sampled_key,
+            symbolic_key: self.source_key.subst(symbolic),
+            sampled_active: self.sampled_active,
+            membership: self.source_permission.subst(symbolic),
+            value,
+        }
     }
 }
 
@@ -923,15 +1080,9 @@ fn lower_is_nonnegative(plan: &MapPlan, bt: &BaseType, ctx: &GenModule) -> bool 
     if matches!(bt, BaseType::Bits(austen_lib::gen_dsl::Sign::Unsigned, _)) {
         return true;
     }
-    eval_in(plan.lower(), &austen_lib::gen_dsl::SymMap::new(), ctx)
+    eval_in(&plan.lower(), &austen_lib::gen_dsl::SymMap::new(), ctx)
         .and_then(|value| value.as_int())
         .is_some_and(|lower| lower >= 0)
-}
-
-fn subst_at(term: &IndexTerm, var: &Sym, key: IndexTerm, outer: &Substitution) -> IndexTerm {
-    let mut subst = outer.clone();
-    subst.insert(var.clone(), key);
-    term.subst(&subst)
 }
 
 fn and(left: IndexTerm, right: IndexTerm) -> IndexTerm {

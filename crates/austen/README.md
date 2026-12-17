@@ -37,6 +37,19 @@ austen test spec.json target.c --duration=30 --work=austen-run
 
 The sanity check reports potentially incomplete specifications without running the target.
 The testing campaign saves findings for replay and reports coverage.
+Use `--function-duration=30` instead of `--duration=30` to test each function sequentially in source order with its own thirty-second budget:
+
+```sh
+austen test spec.json target.c --function-duration=30 --work=austen-run
+```
+
+Per-function timing supports tree engines and single-stage tree-engine chains, including the default Bennet/Darcy chain.
+Seconds must be positive; spans such as `2m` also work.
+`--function=f,g` selects a subset, deduplicated and tested in source order while preserving the original dispatch IDs.
+Compilation and final analysis take additional time.
+It excludes campaign-wide and stage budgets, explicit function selectors, replay, and build-only runs.
+A generation request already running may finish after its deadline; `--strict-duration` discards that late input before execution.
+Cancellation, fatal errors, and `--exit-fast` can stop the campaign early.
 See the [user guide](https://github.com/ZippeyKeys12/austen/blob/master/README.md#try-it) for exporting specifications, replaying inputs, and reporting results in CI.
 
 ## Choosing engines

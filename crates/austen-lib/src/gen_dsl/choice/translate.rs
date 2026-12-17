@@ -1,3 +1,5 @@
+use num_bigint::BigInt;
+
 use crate::gen_dsl::choice::draws::{
     Blind, ChoiceTape, Draw, DrawSource, DrawTape, Site, endless, of_values,
 };
@@ -7,7 +9,9 @@ use crate::gen_dsl::choice::tree::{
     AttachError, Choice, ChoiceTree, Label, Scope, ScopeKey, ScopeMergeError,
 };
 use crate::gen_dsl::incoming::{Grant, Incoming};
-use crate::gen_dsl::lang::base_type::{BaseType, Sign, normalise_to_range, normalise_to_range_big};
+use crate::gen_dsl::lang::base_type::{
+    BaseType, Sign, bits_range, normalise_to_range, normalise_to_range_big,
+};
 use crate::gen_dsl::lang::bytes::value_bytes;
 use crate::gen_dsl::lang::env::Env;
 use crate::gen_dsl::lang::eval::Evaluator;
@@ -1764,7 +1768,7 @@ pub(in crate::gen_dsl) fn value_of_choice(
             let Choice::Struct(members) = choice else {
                 return None;
             };
-            let decls = &ctx.structs.iter().find(|(name, _)| name == tag)?.1.members;
+            let decls = &ctx.find_struct(tag)?.members;
             if decls.len() != members.len() {
                 return None;
             }
@@ -1832,7 +1836,7 @@ pub fn choice_of_value(value: &Value, ct: &Sctype, ctx: &GenModule) -> Option<Ch
             if value_tag != tag {
                 return None;
             }
-            let decls = &ctx.structs.iter().find(|(name, _)| name == tag)?.1.members;
+            let decls = &ctx.find_struct(tag)?.members;
             let members = decls
                 .iter()
                 .map(|(id, member_ct)| {
@@ -1937,10 +1941,7 @@ fn draw_written_aggregate(
     Ok(value)
 }
 
-fn fused_write<'a>(var: &Sym, value: &GenTerm, rest: &'a GenTerm) -> Option<(Label, &'a GenTerm)> {
-    if !matches!(value.term, GenTermKind::Arbitrary) {
-        return None;
-    }
+fn fused_write<'a>(var: &Sym, draw: &GenTerm, rest: &'a GenTerm) -> Option<(Label, &'a GenTerm)> {
     let GenTermKind::WriteChoice {
         label,
         value: written,
@@ -1949,14 +1950,15 @@ fn fused_write<'a>(var: &Sym, value: &GenTerm, rest: &'a GenTerm) -> Option<(Lab
     else {
         return None;
     };
-    if !matches!(&written.term, Term::Sym(sym) if sym == var) {
-        return None;
-    }
-    replay_types_compatible(&written.bt, &value.bt).then_some((*label, after_write))
+    records_arbitrary(var, draw, written).then_some((*label, after_write))
 }
 
-fn replay_types_compatible(written: &BaseType, arbitrary: &BaseType) -> bool {
-    written == arbitrary || matches!((written, arbitrary), (BaseType::Loc(_), BaseType::Loc(_)))
+fn records_arbitrary(var: &Sym, draw: &GenTerm, written: &IndexTerm) -> bool {
+    let same_type = match (&written.bt, &draw.bt) {
+        (BaseType::Loc(_), BaseType::Loc(_)) => true,
+        (written, drawn) => written == drawn,
+    };
+    matches!(draw.term, GenTermKind::Arbitrary) && written.as_sym() == Some(var) && same_type
 }
 
 pub fn scalar_width(bt: &BaseType) -> Option<u16> {
@@ -1974,6 +1976,13 @@ pub fn choice_bits(bt: &BaseType) -> Result<u8, GenFailure> {
     u8::try_from(width).map_err(|_| GenFailure::UnrepresentableWidth { bits: width })
 }
 
+pub(in crate::gen_dsl) fn check_choice_type(bt: &BaseType) -> Result<(), GenFailure> {
+    if !matches!(bt, BaseType::Struct(_)) {
+        choice_bits(bt)?;
+    }
+    Ok(())
+}
+
 pub fn evaluated_write_choice(
     value: &IndexTerm,
     env: &SymMap<Value>,
@@ -1988,9 +1997,7 @@ pub fn evaluated_write_choice_with_evaluator(
     ctx: &GenModule,
     evaluator: &Evaluator<'_>,
 ) -> Result<Option<Choice>, GenFailure> {
-    if !matches!(value.bt, BaseType::Struct(_)) {
-        choice_bits(&value.bt)?;
-    }
+    check_choice_type(&value.bt)?;
     Ok(evaluator
         .eval_checked(value, env)?
         .as_ref()
@@ -2050,10 +2057,7 @@ pub fn index_scalar(bt: &BaseType, i: i128) -> Value {
 }
 
 pub fn call_key(fsym: &Sym) -> ScopeKey {
-    ScopeKey::Str(match &fsym.name {
-        Some(n) => n.clone(),
-        None => fsym.num.to_string(),
-    })
+    ScopeKey::Str(fsym.pp_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2104,7 +2108,7 @@ pub fn check_constraint(
 pub fn check_constraint_with_evaluator(
     c: &LogicalConstraint,
     env: &SymMap<Value>,
-    ctx: &GenModule,
+    _ctx: &GenModule,
     evaluator: &Evaluator<'_>,
 ) -> Result<(), ConstraintError> {
     let verdict = |held: Option<bool>| match held {
@@ -2119,11 +2123,15 @@ pub fn check_constraint_with_evaluator(
             permission,
             body,
         } => {
-            let candidates = quantifier_candidate_range_with_evaluator(
-                permission, &var.0, &var.1, env, ctx, evaluator,
-            )
-            .map_err(|_| ConstraintError::Unevaluatable)?;
-            verdict(evaluator.eval_forall(var, permission, body, candidates.range, env))
+            let candidates = candidate_range(permission, &var.0, &var.1, env, evaluator)
+                .map_err(|_| ConstraintError::Unevaluatable)?;
+            verdict(evaluator.eval_forall_over(
+                var,
+                (!candidates.exact).then_some(permission),
+                body,
+                candidates.range,
+                env,
+            ))
         }
     }
 }
@@ -2692,6 +2700,57 @@ pub struct SymbolicMapBounds {
     pub index_bt: BaseType,
 }
 
+impl SymbolicMapBounds {
+    pub fn at_type(&self, bt: &BaseType) -> bool {
+        self.index_bt == *bt && self.lower.bt == *bt && self.upper.bt == *bt
+    }
+
+    pub(crate) fn evaluated_span(
+        &self,
+        lower: BigInt,
+        mut upper: BigInt,
+        exact_key: Option<&BaseType>,
+    ) -> Option<std::ops::Range<i128>> {
+        if self.upper_inclusive {
+            upper += 1;
+        }
+        concrete_span(self.inclusive_start(lower), upper, exact_key)
+    }
+
+    fn inclusive_start(&self, lower: BigInt) -> BigInt {
+        if self.lower_inclusive {
+            lower
+        } else {
+            lower + 1
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolicMapDomain {
+    pub bounds: SymbolicMapBounds,
+    pub exact: bool,
+}
+
+fn concrete_span(
+    mut lower: BigInt,
+    mut upper: BigInt,
+    exact_key: Option<&BaseType>,
+) -> Option<std::ops::Range<i128>> {
+    if let Some(BaseType::Bits(sign, width)) = exact_key {
+        let (min, max) = bits_range(*sign, *width);
+        lower = lower.max(min);
+        upper = upper.min(max + 1);
+        if upper <= lower {
+            let start = i128::try_from(lower).unwrap_or(0);
+            return Some(start..start);
+        }
+    }
+    let start = i128::try_from(lower).ok()?;
+    let end = i128::try_from(upper).ok()?;
+    Some(start..end.max(start))
+}
+
 fn classify_bound<'a>(t: &'a IndexTerm, var: &Sym) -> Result<Bound<'a>, MapDomainError> {
     let Term::Binop(op, l, r) = &t.term else {
         return Err(MapDomainError::Unsupported);
@@ -2788,8 +2847,7 @@ pub fn symbolic_map_bounds(
     {
         return Err(MapDomainError::Unsupported);
     }
-    let lower = IndexTerm::num_lit(num_bigint::BigInt::from(0), &upper.bt)
-        .ok_or(MapDomainError::Unsupported)?;
+    let lower = IndexTerm::num_lit(BigInt::ZERO, &upper.bt).ok_or(MapDomainError::Unsupported)?;
     Ok(SymbolicMapBounds {
         lower,
         lower_inclusive: true,
@@ -2799,58 +2857,91 @@ pub fn symbolic_map_bounds(
     })
 }
 
+pub fn symbolic_map_domain(
+    perm: &IndexTerm,
+    var: &Sym,
+    var_bt: &BaseType,
+) -> Result<SymbolicMapDomain, MapDomainError> {
+    let numeric = |bt: &BaseType| matches!(bt, BaseType::Integer | BaseType::Bits(_, 1..));
+    if !numeric(var_bt) {
+        return Err(MapDomainError::Unsupported);
+    }
+    match symbolic_map_bounds(perm, var) {
+        Ok(bounds) => {
+            if ![&bounds.index_bt, &bounds.lower.bt, &bounds.upper.bt]
+                .into_iter()
+                .all(numeric)
+            {
+                return Err(MapDomainError::Unsupported);
+            }
+            return Ok(SymbolicMapDomain {
+                bounds,
+                exact: true,
+            });
+        }
+        Err(MapDomainError::Unsupported) => {}
+        Err(error) => return Err(error),
+    }
+
+    let lower = crate::gen_dsl::passes::term_bounds::lower_bound_opt(var, var_bt, perm)
+        .ok_or(MapDomainError::Unsupported)?;
+    let upper = crate::gen_dsl::passes::term_bounds::upper_bound_opt(var, var_bt, perm)
+        .ok_or(MapDomainError::Unsupported)?;
+    if lower.bt != *var_bt
+        || upper.bt != *var_bt
+        || lower.free_vars().contains(var)
+        || upper.free_vars().contains(var)
+    {
+        return Err(MapDomainError::Unsupported);
+    }
+    Ok(SymbolicMapDomain {
+        bounds: SymbolicMapBounds {
+            lower,
+            lower_inclusive: true,
+            upper,
+            upper_inclusive: true,
+            index_bt: var_bt.clone(),
+        },
+        exact: false,
+    })
+}
+
 pub(in crate::gen_dsl) fn map_start(
     perm: &IndexTerm,
     var: &Sym,
     env: &SymMap<Value>,
     ctx: &GenModule,
 ) -> Result<i128, MapDomainError> {
-    map_start_with_evaluator(perm, var, env, ctx, &Evaluator::new(ctx))
-}
-
-pub(in crate::gen_dsl) fn map_start_with_evaluator(
-    perm: &IndexTerm,
-    var: &Sym,
-    env: &SymMap<Value>,
-    ctx: &GenModule,
-    evaluator: &Evaluator<'_>,
-) -> Result<i128, MapDomainError> {
     let bounds = symbolic_map_bounds(perm, var)?;
-    endpoint(&bounds.lower, !bounds.lower_inclusive, env, ctx, evaluator)
+    let lower = endpoint(&bounds.lower, env, &Evaluator::new(ctx))?;
+    i128::try_from(bounds.inclusive_start(lower)).map_err(|_| MapDomainError::Unevaluatable)
 }
 
 fn endpoint(
     term: &IndexTerm,
-    step: bool,
     env: &SymMap<Value>,
-    _ctx: &GenModule,
     evaluator: &Evaluator<'_>,
-) -> Result<i128, MapDomainError> {
-    let n = evaluator
-        .eval(term, env)
-        .and_then(|value| value.as_int())
-        .ok_or(MapDomainError::Unevaluatable)?;
-    if step {
-        n.checked_add(1).ok_or(MapDomainError::Unevaluatable)
-    } else {
-        Ok(n)
+) -> Result<BigInt, MapDomainError> {
+    match (&term.bt, evaluator.eval(term, env)) {
+        (BaseType::Integer, Some(Value::Scalar(Scalar::Int(n) | Scalar::Bits(_, _, n)))) => Ok(n),
+        (BaseType::Bits(sign, width), Some(Value::Scalar(Scalar::Bits(s, w, n))))
+            if (*sign, *width) == (s, w) =>
+        {
+            Ok(n)
+        }
+        _ => Err(MapDomainError::Unevaluatable),
     }
 }
 
-fn candidate_span(
-    lo: i128,
-    hi: i128,
-    limit: Option<i128>,
+pub(in crate::gen_dsl) fn limit_map_span(
+    range: std::ops::Range<i128>,
 ) -> Result<std::ops::Range<i128>, MapDomainError> {
-    if hi <= lo {
-        return Ok(lo..lo);
-    }
-    match limit {
-        None => Ok(lo..hi),
-        Some(limit) => match hi.checked_sub(lo) {
-            Some(n) if n <= limit => Ok(lo..hi),
-            _ => Err(MapDomainError::TooLarge { lo, hi }),
-        },
+    match range.end.checked_sub(range.start) {
+        Some(n) if n <= MAX_MAP_ITERATIONS => Ok(range),
+        _ => Err(MapDomainError::TooLarge {
+            lo: range.start,
+            hi: range.end,
+        }),
     }
 }
 
@@ -2867,24 +2958,28 @@ pub fn map_domain_with_evaluator(
     perm: &IndexTerm,
     var: &Sym,
     env: &SymMap<Value>,
-    ctx: &GenModule,
+    _ctx: &GenModule,
     evaluator: &Evaluator<'_>,
 ) -> Result<std::ops::Range<i128>, MapDomainError> {
-    map_domain_with_limit(perm, var, env, ctx, evaluator, Some(MAX_MAP_ITERATIONS))
+    limit_map_span(bounds_span(
+        &symbolic_map_bounds(perm, var)?,
+        None,
+        env,
+        evaluator,
+    )?)
 }
 
-fn map_domain_with_limit(
-    perm: &IndexTerm,
-    var: &Sym,
+pub(in crate::gen_dsl) fn bounds_span(
+    bounds: &SymbolicMapBounds,
+    exact_key: Option<&BaseType>,
     env: &SymMap<Value>,
-    ctx: &GenModule,
     evaluator: &Evaluator<'_>,
-    limit: Option<i128>,
 ) -> Result<std::ops::Range<i128>, MapDomainError> {
-    let bounds = symbolic_map_bounds(perm, var)?;
-    let lo = endpoint(&bounds.lower, !bounds.lower_inclusive, env, ctx, evaluator)?;
-    let hi = endpoint(&bounds.upper, bounds.upper_inclusive, env, ctx, evaluator)?;
-    candidate_span(lo, hi, limit)
+    let lower = endpoint(&bounds.lower, env, evaluator)?;
+    let upper = endpoint(&bounds.upper, env, evaluator)?;
+    bounds
+        .evaluated_span(lower, upper, exact_key)
+        .ok_or(MapDomainError::Unevaluatable)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2934,62 +3029,33 @@ pub fn map_candidate_range_with_evaluator(
     var: &Sym,
     var_bt: &BaseType,
     env: &SymMap<Value>,
-    ctx: &GenModule,
+    _ctx: &GenModule,
     evaluator: &Evaluator<'_>,
 ) -> Result<MapCandidates, MapDomainError> {
-    candidate_range_with_limit(
-        perm,
-        var,
-        var_bt,
-        env,
-        ctx,
-        evaluator,
-        Some(MAX_MAP_ITERATIONS),
-    )
-}
-
-fn quantifier_candidate_range_with_evaluator(
-    perm: &IndexTerm,
-    var: &Sym,
-    var_bt: &BaseType,
-    env: &SymMap<Value>,
-    ctx: &GenModule,
-    evaluator: &Evaluator<'_>,
-) -> Result<MapCandidates, MapDomainError> {
-    candidate_range_with_limit(perm, var, var_bt, env, ctx, evaluator, None)
-}
-
-fn candidate_range_with_limit(
-    perm: &IndexTerm,
-    var: &Sym,
-    var_bt: &BaseType,
-    env: &SymMap<Value>,
-    ctx: &GenModule,
-    evaluator: &Evaluator<'_>,
-    limit: Option<i128>,
-) -> Result<MapCandidates, MapDomainError> {
-    match map_domain_with_limit(perm, var, env, ctx, evaluator, limit) {
-        Ok(range) => return Ok(MapCandidates { range, exact: true }),
-        Err(MapDomainError::Unsupported) => {}
-        Err(error) => return Err(error),
-    }
-
-    let lower = crate::gen_dsl::passes::term_bounds::lower_bound_opt(var, var_bt, perm)
-        .ok_or(MapDomainError::Unsupported)?;
-    let upper = crate::gen_dsl::passes::term_bounds::upper_bound_opt(var, var_bt, perm)
-        .ok_or(MapDomainError::Unsupported)?;
-    if lower.bt != *var_bt
-        || upper.bt != *var_bt
-        || lower.free_vars().contains(var)
-        || upper.free_vars().contains(var)
-    {
-        return Err(MapDomainError::Unsupported);
-    }
-    let lo = endpoint(&lower, false, env, ctx, evaluator)?;
-    let hi = endpoint(&upper, true, env, ctx, evaluator)?;
+    let MapCandidates { range, exact } = candidate_range(perm, var, var_bt, env, evaluator)?;
     Ok(MapCandidates {
-        range: candidate_span(lo, hi, limit)?,
-        exact: false,
+        range: limit_map_span(range)?,
+        exact,
+    })
+}
+
+fn candidate_range(
+    perm: &IndexTerm,
+    var: &Sym,
+    var_bt: &BaseType,
+    env: &SymMap<Value>,
+    evaluator: &Evaluator<'_>,
+) -> Result<MapCandidates, MapDomainError> {
+    let domain = symbolic_map_domain(perm, var, var_bt)?;
+    let range = bounds_span(
+        &domain.bounds,
+        domain.exact.then_some(var_bt),
+        env,
+        evaluator,
+    )?;
+    Ok(MapCandidates {
+        range,
+        exact: domain.exact,
     })
 }
 

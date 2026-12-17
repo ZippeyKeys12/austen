@@ -1,7 +1,9 @@
+use austen_lib::spec::take_authority::{Concrete, owners_agree, root_fits};
 use austen_lib::spec::{
     ArgType, BaseType, Ensures, FunctionSpec, IndexTerm, Init, Lat, PointerOrigin, PredicateDef,
-    Request, RequestName, Scalar, Sctype, SpecModule, Sym, SymMap, Value, check_owned_request,
-    check_predicate_call, check_quantified_permission, check_quantified_request,
+    Request, RequestName, Scalar, Sctype, SpecModule, Sym, SymMap, SymbolicMapDomain, Value,
+    check_owned_request, check_predicate_call, check_quantified_permission,
+    check_quantified_request,
 };
 
 use super::memory::pointer_origin;
@@ -10,12 +12,13 @@ use super::{
     MemoryRegion, MemoryView, ObjectState, OwnershipExtent, PostState, RegionKind, TrackedObject,
 };
 use austen_lib::spec::eval::{
-    bits, boolean, check_constraint_with_defaults as check_constraint, decode,
-    eval_with_defaults as eval, finite_domain_with_defaults as finite_domain, pointer_scalar,
-    size_of, struct_layout,
+    DecodeError, QuantifiedCandidates, bits, boolean,
+    check_constraint_with_defaults as check_constraint, decode, eval_with_defaults as eval,
+    pointer_scalar, quantified_candidates_with_defaults, size_of, struct_layout,
 };
 
 const MAX_PREDICATE_DEPTH: usize = 128;
+const OWNED_BYTES_UNDECODABLE: &str = "Owned resource bytes do not decode at the binding type";
 const EXTENT_PREFLIGHT_THRESHOLD: i128 = 4096;
 static EMPTY_DEFAULTS: austen_lib::spec::DefaultChoices = austen_lib::spec::DefaultChoices::new();
 
@@ -60,6 +63,7 @@ pub enum PreFailure {
     NullTake { step: usize },
     UnauthorizedTake { step: usize },
     OverlappingTake { step: usize },
+    InvalidBoolRepresentation { step: usize },
     ResourceValueMismatch { step: usize, symbol: Sym },
 }
 
@@ -71,6 +75,7 @@ pub enum PostFailure {
     OverlappingTake { step: usize },
     OutOfBoundsTake { step: usize },
     FreedTake { step: usize },
+    InvalidBoolRepresentation { step: usize },
     LeakedOwnership { intervals: Vec<OwnershipExtent> },
 }
 
@@ -310,6 +315,9 @@ fn pre_error(error: WalkError) -> PreVerdict {
             CommonFailure::ResourceValueMismatch { step, symbol } => {
                 PreFailure::ResourceValueMismatch { step, symbol }
             }
+            CommonFailure::InvalidBoolRepresentation { step } => {
+                PreFailure::InvalidBoolRepresentation { step }
+            }
         }),
         WalkError::Unsupported(error) => PreVerdict::Unsupported(error),
         WalkError::Internal(error) => PreVerdict::InternalError(error),
@@ -325,6 +333,9 @@ fn post_error(error: WalkError) -> PostVerdict {
             CommonFailure::OverlappingTake { step } => PostFailure::OverlappingTake { step },
             CommonFailure::FreedTake { step } => PostFailure::FreedTake { step },
             CommonFailure::OutOfBoundsTake { step } => PostFailure::OutOfBoundsTake { step },
+            CommonFailure::InvalidBoolRepresentation { step } => {
+                PostFailure::InvalidBoolRepresentation { step }
+            }
             CommonFailure::ResourceValueMismatch { step, .. } => {
                 return PostVerdict::Unsupported(Unsupported::new(format!(
                     "post-state resource binding unexpectedly reused at step {step}"
@@ -638,6 +649,7 @@ enum CommonFailure {
     FreedTake { step: usize },
     OutOfBoundsTake { step: usize },
     ResourceValueMismatch { step: usize, symbol: Sym },
+    InvalidBoolRepresentation { step: usize },
 }
 
 #[derive(Debug)]
@@ -743,11 +755,6 @@ impl ResidualOwnership {
     }
 }
 
-fn contains_closed(region: &MemoryRegion, addr: u64) -> bool {
-    addr.checked_sub(region.base)
-        .is_some_and(|offset| offset <= region.size)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AllocationClaim {
     extent: OwnershipExtent,
@@ -822,13 +829,17 @@ impl Reader<'_> {
         )
     }
 
-    fn finite_domain(
+    fn quantified_candidates(
         &self,
-        bounds: &austen_lib::spec::SymbolicMapBounds,
+        domain: &SymbolicMapDomain,
+        permission: &IndexTerm,
+        index: &(Sym, BaseType),
         env: &SymMap<Value>,
-    ) -> Option<std::ops::Range<i128>> {
-        finite_domain(
-            bounds,
+    ) -> Option<QuantifiedCandidates> {
+        quantified_candidates_with_defaults(
+            domain,
+            permission,
+            index,
             env,
             self.module,
             &|addr| self.origin(addr),
@@ -836,8 +847,33 @@ impl Reader<'_> {
         )
     }
 
-    fn decode(&self, bytes: &[u8], ct: &Sctype, expected: &BaseType) -> Option<Value> {
+    fn decode(
+        &self,
+        bytes: &[u8],
+        ct: &Sctype,
+        expected: &BaseType,
+        unsupported: &'static str,
+    ) -> Result<Value, WalkError> {
+        self.decode_bytes(bytes, ct, expected)
+            .map_err(|error| self.decode_failure(error, unsupported))
+    }
+
+    fn decode_bytes(
+        &self,
+        bytes: &[u8],
+        ct: &Sctype,
+        expected: &BaseType,
+    ) -> Result<Value, DecodeError> {
         decode(bytes, ct, expected, self.module, &|addr| self.origin(addr))
+    }
+
+    fn decode_failure(&self, error: DecodeError, unsupported: &'static str) -> WalkError {
+        match error {
+            DecodeError::InvalidBoolRepresentation => {
+                WalkError::Failure(CommonFailure::InvalidBoolRepresentation { step: self.step })
+            }
+            DecodeError::Unsupported => WalkError::Unsupported(Unsupported::new(unsupported)),
+        }
     }
 }
 
@@ -901,9 +937,7 @@ impl<'a> Reader<'a> {
                         }
                         env.insert(symbol.clone(), bound.value);
                         provenance.insert(symbol.clone(), bound.provenance);
-                    } else if !self.phase.is_pre()
-                        && matches!(request.name(), RequestName::Owned(_, Init::Uninit))
-                    {
+                    } else if matches!(request.name(), RequestName::Owned(_, Init::Uninit)) {
                         env.remove(symbol);
                         provenance.remove(symbol);
                     }
@@ -967,9 +1001,10 @@ impl<'a> Reader<'a> {
                 let (key, value) = check_quantified_request(bt, &q.1).map_err(|defect| {
                     WalkError::Unsupported(Unsupported::new(defect.to_string()))
                 })?;
-                let bounds = check_quantified_permission(permission, &q.0).map_err(|defect| {
-                    WalkError::Unsupported(Unsupported::new(defect.to_string()))
-                })?;
+                let domain =
+                    check_quantified_permission(permission, &q.0, &q.1).map_err(|defect| {
+                        WalkError::Unsupported(Unsupported::new(defect.to_string()))
+                    })?;
                 let roots = self.term_roots(pointer, env, provenance);
                 let (base, origin) = self.pointer(pointer, env)?;
                 let stride = size_of(self.module, step).ok_or_else(|| {
@@ -977,44 +1012,42 @@ impl<'a> Reader<'a> {
                         "quantified resource has an unsized stride",
                     ))
                 })?;
-                let domain = self.finite_domain(&bounds, env).ok_or_else(|| {
-                    WalkError::Unsupported(Unsupported::new(
-                        "quantified resource permission is not a finite range",
-                    ))
-                })?;
-                if domain
-                    .end
-                    .checked_sub(domain.start)
-                    .is_none_or(|n| n > EXTENT_PREFLIGHT_THRESHOLD)
+                let candidates = self
+                    .quantified_candidates(&domain, permission, q, env)
+                    .ok_or_else(|| {
+                        WalkError::Unsupported(Unsupported::new(
+                            "quantified resource permission is not a finite range",
+                        ))
+                    })?;
+                if let QuantifiedCandidates::Exact(range) = &candidates
+                    && range
+                        .end
+                        .checked_sub(range.start)
+                        .is_none_or(|n| n > EXTENT_PREFLIGHT_THRESHOLD)
+                    && !self.phase.is_pre()
+                    && let RequestName::Owned(ct, init) = name
+                    && let Some(extent) = quantified::Range::new(base, stride, range)
+                    && self.take_quantified(ct, *init, value, origin, extent)?
                 {
-                    if !self.phase.is_pre()
-                        && bounds.index_bt == *key
-                        && bounds.lower.bt == *key
-                        && bounds.upper.bt == *key
-                        && let RequestName::Owned(ct, init) = name
-                        && let Some(range) = quantified::Range::new(base, stride, key, &domain)
-                        && self.range_permitted(permission, q, &domain, env)
-                        && self.take_quantified(ct, *init, value, origin, range)?
-                    {
-                        return Ok(None);
-                    }
+                    return Ok(None);
                 }
                 let previous = env.remove(&q.0);
                 let previous_provenance = provenance.remove(&q.0);
                 let mut entries = Vec::new();
                 let mut result_provenance = Vec::new();
-                let mut missing_held_uninit = false;
-                for index in domain {
+                let mut missing_uninit = false;
+                for index in candidates.indices() {
                     env.insert(q.0.clone(), index_value(key, index)?);
-                    let permitted =
-                        self.eval(permission, env)
+                    if !domain.exact
+                        && !self
+                            .eval(permission, env)
                             .and_then(boolean)
                             .ok_or_else(|| {
                                 WalkError::Unsupported(Unsupported::new(
                                     "quantified resource permission is not evaluable",
                                 ))
-                            })?;
-                    if !permitted {
+                            })?
+                    {
                         continue;
                     }
                     let addr = base.wrapping_add(stride.wrapping_mul(index as u64));
@@ -1035,12 +1068,12 @@ impl<'a> Reader<'a> {
                         result_provenance.push((index, result.provenance));
                         entries.push((index, result.value));
                     } else if matches!(name, RequestName::Owned(_, Init::Uninit)) {
-                        missing_held_uninit = true;
+                        missing_uninit = true;
                     }
                 }
                 restore(env, &q.0, previous);
                 restore(provenance, &q.0, previous_provenance);
-                if missing_held_uninit {
+                if missing_uninit {
                     return Ok(None);
                 }
                 let value = Value::Map {
@@ -1166,11 +1199,14 @@ impl<'a> Reader<'a> {
             }));
         }
         if size == 0 {
-            return self.decode(&[], ct, expected).map(Some).ok_or_else(|| {
-                WalkError::Unsupported(Unsupported::new(
+            return self
+                .decode(
+                    &[],
+                    ct,
+                    expected,
                     "zero-sized Owned resource has no canonical value",
-                ))
-            });
+                )
+                .map(Some);
         }
         let effective_origin = self
             .effective_origin(pointer, extent)
@@ -1216,13 +1252,11 @@ impl<'a> Reader<'a> {
                 self.memory.write_back_foreign(extent.base, &self.scratch)?;
             }
         }
-        self.decode(&self.scratch, ct, expected)
-            .map(Some)
-            .ok_or_else(|| {
-                WalkError::Unsupported(Unsupported::new(
-                    "Owned resource bytes do not decode at the binding type",
-                ))
-            })
+        match self.decode_bytes(&self.scratch, ct, expected) {
+            Ok(value) => Ok(Some(value)),
+            Err(DecodeError::InvalidBoolRepresentation) if init == Init::Uninit => Ok(None),
+            Err(error) => Err(self.decode_failure(error, OWNED_BYTES_UNDECODABLE)),
+        }
     }
 
     fn check_extent(
@@ -1319,7 +1353,7 @@ impl<'a> Reader<'a> {
                 })
             }
             (Sctype::Struct(_), _) | (Sctype::Array(_, _), _) => {
-                self.unsupported("Owned resource bytes do not decode at the binding type")
+                self.unsupported(OWNED_BYTES_UNDECODABLE)
             }
             _ => {
                 let size = size_of(self.module, ct).ok_or_else(|| {
@@ -1329,11 +1363,7 @@ impl<'a> Reader<'a> {
                 if size != 0 {
                     self.memory.write_back(addr, &self.scratch)?;
                 }
-                self.decode(&self.scratch, ct, expected).ok_or_else(|| {
-                    WalkError::Unsupported(Unsupported::new(
-                        "Owned resource bytes do not decode at the binding type",
-                    ))
-                })
+                self.decode(&self.scratch, ct, expected, OWNED_BYTES_UNDECODABLE)
             }
         }
     }
@@ -1412,9 +1442,15 @@ impl<'a> Reader<'a> {
             else {
                 continue;
             };
-            if learned.replace(global).is_some_and(|prior| prior != global) {
+            if !owners_agree(
+                &Concrete,
+                learned.is_none(),
+                learned.unwrap_or(global),
+                global,
+            ) {
                 return Err(CommonFailure::UnauthorizedTake { step: self.step });
             }
+            learned = Some(global);
         }
 
         if let Some(global) = learned {
@@ -1458,7 +1494,11 @@ impl<'a> Reader<'a> {
         self.regions.iter().filter(move |region| {
             region.writable
                 && matches!(region.kind, RegionKind::Global(_))
-                && roots.iter().all(|root| contains_closed(region, *root))
+                && region.end().is_some_and(|end| {
+                    roots
+                        .iter()
+                        .all(|&root| root_fits(&Concrete, root, region.base, end, true))
+                })
         })
     }
 
@@ -1578,12 +1618,12 @@ impl<'a> Reader<'a> {
                 })?;
                 self.memory
                     .read_into(addr, layout.size, &mut self.scratch)?;
-                self.decode(&self.scratch, &Sctype::Struct(tag.clone()), bt)
-                    .ok_or_else(|| {
-                        WalkError::Unsupported(Unsupported::new(
-                            "returned struct does not decode at the return binding",
-                        ))
-                    })
+                self.decode(
+                    &self.scratch,
+                    &Sctype::Struct(tag.clone()),
+                    bt,
+                    "returned struct does not decode at the return binding",
+                )
             }
             _ => self.unsupported("return binding type is not supported"),
         }

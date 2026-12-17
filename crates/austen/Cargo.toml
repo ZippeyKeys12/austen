@@ -1,12 +1,12 @@
 [package]
 name = "austen"
 description = "Property-based testing for C code with JSON specifications: the austen CLI, harness generation, and campaign orchestration"
-edition = { workspace = true }
-version = { workspace = true }
-license = { workspace = true }
-repository = { workspace = true }
-rust-version = { workspace = true }
-exclude = { workspace = true }
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 autotests = false
 autobenches = false
 autoexamples = false
@@ -37,14 +37,14 @@ libfuzzer-vendored = ["libfuzzer", "austen-libfuzzer/vendored"]
 
 [dependencies]
 austen-lib = { workspace = true, features = ["driver"] }
-clap = { workspace = true }
-humantime = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-anstream = { workspace = true }
-anstyle = { workspace = true }
-indicatif = { workspace = true }
-ctrlc = { workspace = true }
+clap.workspace = true
+humantime.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anstream.workspace = true
+anstyle.workspace = true
+indicatif.workspace = true
+ctrlc.workspace = true
 austen-bennet = { workspace = true, optional = true }
 austen-wickham = { workspace = true, optional = true }
 austen-darcy = { workspace = true, optional = true }
@@ -52,12 +52,13 @@ austen-aflpp = { workspace = true, optional = true }
 austen-honggfuzz = { workspace = true, optional = true }
 austen-radamsa = { workspace = true, optional = true }
 austen-libfuzzer = { workspace = true, optional = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-libc = { workspace = true }
-fnv = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+fnv.workspace = true
 
 [build-dependencies]
-fnv = { workspace = true }
-serde_json = { workspace = true }
+fnv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+

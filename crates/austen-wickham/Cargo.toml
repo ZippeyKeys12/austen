@@ -1,12 +1,12 @@
 [package]
 name = "austen-wickham"
 description = "Rejection-sampling generator engine for Austen with sized draws and AUSTIN-style pointer generation"
-edition = { workspace = true }
-version = { workspace = true }
-license = { workspace = true }
-repository = { workspace = true }
-rust-version = { workspace = true }
-exclude = { workspace = true }
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 autotests = false
 autobenches = false
 autoexamples = false
@@ -15,4 +15,5 @@ autoexamples = false
 bench = false
 
 [dependencies]
-austen-lib = { workspace = true }
+austen-lib.workspace = true
+

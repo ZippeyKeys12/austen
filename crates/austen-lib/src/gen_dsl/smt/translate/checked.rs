@@ -125,7 +125,10 @@ impl Translator<'_> {
                         BaseType::Integer | BaseType::Bits(..),
                         BaseType::Integer | BaseType::Bits(..)
                     ) | (BaseType::Bits(..), BaseType::Loc(_))
-                        | (BaseType::Loc(_), BaseType::Bits(..) | BaseType::Loc(_))
+                        | (
+                            BaseType::Loc(_),
+                            BaseType::Integer | BaseType::Bits(..) | BaseType::Loc(_)
+                        )
                 ) {
                     return Err(SmtError::UnsupportedCast {
                         from: a.value.bt.clone(),

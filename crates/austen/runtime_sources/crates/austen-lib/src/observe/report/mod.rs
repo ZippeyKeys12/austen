@@ -1,10 +1,6 @@
-mod token;
-
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-use token::stable_tokens;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -46,6 +42,8 @@ pub struct RunReport {
     pub selected: Option<u64>,
     pub dispatched: Option<u64>,
     pub oracle: Option<OracleReport>,
+    #[serde(default)]
+    pub unsupported_paths: Vec<UnsupportedPathReport>,
 
     pub crashes: Option<usize>,
     pub findings: Option<Findings>,
@@ -61,6 +59,76 @@ pub struct RunReport {
     pub stage: Stage,
     pub error: Option<ErrorReport>,
     pub exit: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum UnsupportedPathReport {
+    UnsupportedBranchPruned {
+        generator: String,
+        condition: String,
+        when: bool,
+        #[serde(flatten)]
+        blocker: GeneratorBlockerReport,
+    },
+    UnsupportedGenerator {
+        function: String,
+        #[serde(flatten)]
+        blocker: GeneratorBlockerReport,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratorBlockerReport {
+    pub blocked_in: String,
+    pub site: String,
+    pub unsupported: String,
+    pub detail: String,
+    pub error: bool,
+}
+
+impl UnsupportedPathReport {
+    pub fn from_warning(warning: &super::Warning) -> Option<Self> {
+        use super::Warning as W;
+        let blocker = |blocked_in: &String, site, unsupported, detail: &String, error| {
+            GeneratorBlockerReport {
+                blocked_in: blocked_in.clone(),
+                site: String::from(site),
+                unsupported: String::from(unsupported),
+                detail: detail.clone(),
+                error,
+            }
+        };
+        match warning {
+            W::UnsupportedBranchPruned {
+                generator,
+                condition,
+                when,
+                blocked_in,
+                site,
+                unsupported,
+                detail,
+                error,
+            } => Some(Self::UnsupportedBranchPruned {
+                generator: generator.clone(),
+                condition: condition.clone(),
+                when: *when,
+                blocker: blocker(blocked_in, *site, *unsupported, detail, *error),
+            }),
+            W::UnsupportedGenerator {
+                function,
+                blocked_in,
+                site,
+                unsupported,
+                detail,
+                error,
+            } => Some(Self::UnsupportedGenerator {
+                function: function.clone(),
+                blocker: blocker(blocked_in, *site, *unsupported, detail, *error),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +196,8 @@ pub struct CampaignConfiguration {
     #[serde(default)]
     pub chain_discard_limit: Option<u64>,
     pub duration_seconds: Option<u64>,
+    #[serde(default)]
+    pub function_duration_seconds: Option<u64>,
     pub seed: Option<u64>,
     pub replay: Option<PathBuf>,
     pub record: Option<PathBuf>,
@@ -516,6 +586,7 @@ stable_tokens! {
 stable_tokens! {
     pub enum Budget {
         Seconds => "seconds",
+        FunctionSeconds => "function-seconds",
         Unbounded => "unbounded",
         Tape => "tape",
         Build => "build",
@@ -572,6 +643,7 @@ stable_tokens! {
         DriverParseSpec => "driver.parse-spec",
         DriverNoFunctions => "driver.no-functions",
         DriverNoSuchFunction => "driver.no-such-function",
+        DriverInvalidFunctionSelection => "driver.invalid-function-selection",
         DriverFunctionNotFirst => "driver.function-not-first",
         DriverConvert => "driver.convert",
         DriverNotWellScoped => "driver.not-well-scoped",

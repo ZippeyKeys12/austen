@@ -1,9 +1,10 @@
 use num_bigint::BigInt;
 
+use crate::gen_dsl::dsl::{base_type_text, c_type_text, sym_text};
 use crate::gen_dsl::lang::base_type::{BaseType, bits_range};
 use crate::gen_dsl::lang::index_term::{BinOp, Const, IndexTerm, Term};
 use crate::gen_dsl::lang::make_term::uintptr_bt;
-use crate::gen_dsl::lang::sctype::Sctype;
+use crate::gen_dsl::lang::sctype::{IntegerType, Sctype};
 use crate::gen_dsl::lang::struct_def::StructDef;
 use crate::gen_dsl::lang::sym::Sym;
 
@@ -13,16 +14,16 @@ pub const SYNTHETIC_SYM_BASE: u64 = 1 << 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValueCheckError {
-    #[error("no LP64 layout for C type {0:?}")]
+    #[error("no LP64 layout for C type `{}`", c_type_text(.0))]
     UnsizedCtype(Sctype),
-    #[error("no definition for struct {tag:?}")]
+    #[error("no definition for struct `{}`", sym_text(.tag))]
     UnknownStruct { tag: Sym },
-    #[error("expected {expected:?}, got {actual:?}")]
+    #[error("expected `{}`, got `{}`", base_type_text(.expected), base_type_text(.actual))]
     TypeMismatch {
         expected: BaseType,
         actual: BaseType,
     },
-    #[error("no value check at base type {0:?}")]
+    #[error("no value check at base type `{}`", base_type_text(.0))]
     UnsupportedBaseType(BaseType),
     #[error("value check nests deeper than {limit}")]
     TooDeep { limit: usize },
@@ -80,6 +81,9 @@ fn value_check_at(
     let deeper = depth + 1;
     match ct {
         Sctype::Void | Sctype::Byte => Ok(IndexTerm::boolean(true)),
+        Sctype::Integer(IntegerType::Bool) if about.bt == BaseType::Bool => {
+            Ok(IndexTerm::boolean(true))
+        }
         Sctype::Integer(it) => {
             let (min, max) = it
                 .range()
@@ -115,8 +119,8 @@ fn value_check_at(
             if n == 0 {
                 return Ok(IndexTerm::boolean(true));
             }
-            let (index_bt, item_bt) = match &about.bt {
-                BaseType::Map(k, v) => ((**k).clone(), (**v).clone()),
+            let index_bt = match &about.bt {
+                BaseType::Map(k, _) => (**k).clone(),
                 other => {
                     return Err(ValueCheckError::TypeMismatch {
                         expected: BaseType::make_map(uintptr_bt(), BaseType::Unit),
@@ -126,10 +130,7 @@ fn value_check_at(
             };
             let sym = fresh_index(about);
             let index = IndexTerm::sym(sym.clone(), index_bt.clone());
-            let element = IndexTerm {
-                term: Term::MapGet(Box::new(about.clone()), Box::new(index)),
-                bt: item_bt,
-            };
+            let element = IndexTerm::map_get(about.clone(), index);
             let body = value_check_at(good, item, &element, structs, deeper)?;
             Ok(IndexTerm {
                 term: Term::EachI {

@@ -195,9 +195,9 @@ impl PreparationPlan {
         global_link_args(&self.layout)
     }
 
-    pub fn execute(
+    pub fn execute<G>(
         &self,
-        mut before_command: impl FnMut(&CommandSpec),
+        mut before_command: impl FnMut(&CommandSpec) -> G,
     ) -> Result<(), PreparationError> {
         self.materialize()?;
         for command in self.commands() {
@@ -210,7 +210,7 @@ impl PreparationPlan {
                     source,
                 });
             }
-            before_command(command);
+            let _command_scope = before_command(command);
             let status = Command::new(&command.program)
                 .args(&command.args)
                 .status()
@@ -938,7 +938,7 @@ fn prepare_archive(req: &Context) -> Result<PreparationPlan, PreparationError> {
                 .collect::<Vec<_>>(),
             req.allocation,
         )
-        .map_err(&fail)?
+        .map_err(fail)?
     } else {
         Vec::new()
     };
@@ -1007,7 +1007,7 @@ fn prepare_archive(req: &Context) -> Result<PreparationPlan, PreparationError> {
             global_index,
             global,
         )
-        .map_err(&fail)?;
+        .map_err(fail)?;
         assigned[*member_index].push(definition);
     }
 
@@ -1025,7 +1025,7 @@ fn prepare_archive(req: &Context) -> Result<PreparationPlan, PreparationError> {
     }
     for (member, resolved) in staged.iter_mut().zip(assigned) {
         if !resolved.is_empty() {
-            validate_global_architecture(&member.inspection.facts).map_err(&fail)?;
+            validate_global_architecture(&member.inspection.facts).map_err(fail)?;
         }
         member.rewrite = plan_object_rewrite(&member.inspection.facts, &resolved, globals);
     }
@@ -1037,7 +1037,7 @@ fn prepare_archive(req: &Context) -> Result<PreparationPlan, PreparationError> {
         staged.iter().map(|member| &member.rewrite),
         &all_input_sections,
     )
-    .map_err(&fail)?;
+    .map_err(fail)?;
     place_global_sections(
         &mut staged
             .iter_mut()
@@ -1045,7 +1045,7 @@ fn prepare_archive(req: &Context) -> Result<PreparationPlan, PreparationError> {
             .collect::<Vec<_>>(),
         req.placement,
     )
-    .map_err(&fail)?;
+    .map_err(fail)?;
 
     let main_replacement = if defines_main {
         Some(match main_plan {
@@ -1077,7 +1077,7 @@ fn prepare_archive(req: &Context) -> Result<PreparationPlan, PreparationError> {
             bytes: member.into_bytes(),
         });
         let (sections, member_globals, global_args) =
-            materialize_object_rewrite(&rewrite, globals).map_err(&fail)?;
+            materialize_object_rewrite(&rewrite, globals).map_err(fail)?;
         let rewrite_main = main_replacement
             .as_ref()
             .filter(|_| inspection.mentions().any(|name| name == "main"))
@@ -1528,12 +1528,14 @@ fn place_global_sections(
                 section.input, section.align
             ));
         }
-        let start = align_up(cursor, alignment)
+        let start = cursor
+            .checked_next_multiple_of(alignment)
             .ok_or_else(|| "fixed global-section addresses overflow u64".to_string())?;
         let end = start
             .checked_add(section.size.max(1))
             .ok_or_else(|| "fixed global-section extent overflows u64".to_string())?;
-        cursor = align_up(end, placement.alignment)
+        cursor = end
+            .checked_next_multiple_of(placement.alignment)
             .ok_or_else(|| "fixed global-section addresses overflow u64".to_string())?;
         section.start = Some(start);
     }
@@ -1614,11 +1616,6 @@ fn prepare_globals_from_inspection(
     let mut rewrite = plan_object_rewrite(&inspection.facts, &resolved, globals);
     place_global_sections(&mut [&mut rewrite], placement)?;
     materialize_object_rewrite(&rewrite, globals)
-}
-
-fn align_up(value: u64, align: u64) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
-    value.checked_add(align - 1).map(|sum| sum & !(align - 1))
 }
 
 fn validate_prepared_target(

@@ -1,8 +1,9 @@
 use num_bigint::BigInt;
 
 use austen_lib::gen_dsl::{
-    BaseType, BinOp, GenModule, IndexTerm, MapDomainError, Sign, Substitution, Sym, SymMap,
-    SymbolicMapBounds, Term, UnOp, Value, eval_in, normalise_to_range_big, symbolic_map_bounds,
+    BaseType, BinOp, Const, GenModule, IndexTerm, MapDomainError, Sign, Substitution, Sym, SymMap,
+    SymbolicMapBounds, SymbolicMapDomain, Term, UnOp, Value, bits_range, eval_in,
+    normalise_to_range_big, symbolic_map_domain,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,12 +12,15 @@ pub(crate) struct MapPlan {
     upper: IndexTerm,
     nonempty: IndexTerm,
     length_constraint: IndexTerm,
+    key_bt: BaseType,
     candidates: Candidates,
+    exact_bounds: Option<SymbolicMapBounds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Candidates {
     Contiguous(usize),
+    Mathematical(usize),
     Explicit(Vec<IndexTerm>),
 }
 
@@ -32,17 +36,18 @@ impl MapPlan {
             1,
             austen_lib::gen_dsl::choice::translate::MAX_MAP_ITERATIONS as usize,
         );
-        let source = match symbolic_map_bounds(permission, var) {
-            Ok(source) => source,
-            Err(MapDomainError::Unsupported) => {
-                return Self::static_bounded(permission, var, var_bt, ctx, max_array_length);
-            }
-            Err(error) => return Err(error),
-        };
-        if source.index_bt != *var_bt || source.lower.bt != *var_bt || source.upper.bt != *var_bt {
-            return Err(MapDomainError::Unsupported);
+        let SymbolicMapDomain {
+            bounds: source,
+            exact,
+        } = symbolic_map_domain(permission, var, var_bt)?;
+        if !exact {
+            return Self::static_bounded(permission, var, var_bt, source, ctx, max_array_length);
         }
-        let candidate_count = potential_count(&source, var_bt, ctx, max_array_length);
+        if !source.at_type(var_bt) {
+            return Self::mathematical(source, var_bt, ctx, max_array_length);
+        }
+        let candidate_count =
+            potential_count(numeric_endpoints(&source, ctx), var_bt, max_array_length);
         let lower = effective_lower(&source, var_bt)?;
         let upper = effective_upper(&source, var_bt)?;
         let nonempty = substitute_var(permission, var, lower.clone());
@@ -60,7 +65,50 @@ impl MapPlan {
             upper,
             nonempty,
             length_constraint,
+            key_bt: var_bt.clone(),
             candidates: Candidates::Contiguous(candidate_count),
+            exact_bounds: Some(source),
+        })
+    }
+
+    fn mathematical(
+        mut source: SymbolicMapBounds,
+        var_bt: &BaseType,
+        ctx: &GenModule,
+        max_array_length: usize,
+    ) -> Result<Self, MapDomainError> {
+        let integer = BaseType::Integer;
+        let widen = |term| IndexTerm {
+            term: Term::Cast(integer.clone(), Box::new(term)),
+            bt: integer.clone(),
+        };
+        source.lower = widen(source.lower);
+        source.upper = widen(source.upper);
+        let mut lower = effective_lower(&source, &integer)?;
+        let mut upper = effective_upper(&source, &integer)?;
+        if let BaseType::Bits(sign, width) = *var_bt {
+            let (min, max) = bits_range(sign, width);
+            let min = IndexTerm::num_lit(min, &integer).unwrap();
+            let max = IndexTerm::num_lit(max, &integer).unwrap();
+            lower = integer_ite(IndexTerm::lt(lower.clone(), min.clone()), min, lower);
+            upper = integer_ite(IndexTerm::lt(max.clone(), upper.clone()), max, upper);
+        }
+        let candidate_count = potential_count(
+            (endpoint_value(&lower, ctx), endpoint_value(&upper, ctx)),
+            var_bt,
+            max_array_length,
+        );
+        let nonempty = IndexTerm::le(lower.clone(), upper.clone());
+        let first_past_cap = offset_from(lower.clone(), max_array_length, &integer)?;
+        let length_constraint = IndexTerm::lt(upper.clone(), first_past_cap);
+        Ok(Self {
+            lower,
+            upper,
+            nonempty,
+            length_constraint,
+            key_bt: var_bt.clone(),
+            candidates: Candidates::Mathematical(candidate_count),
+            exact_bounds: None,
         })
     }
 
@@ -68,22 +116,10 @@ impl MapPlan {
         permission: &IndexTerm,
         var: &Sym,
         var_bt: &BaseType,
+        SymbolicMapBounds { lower, upper, .. }: SymbolicMapBounds,
         ctx: &GenModule,
         max_array_length: usize,
     ) -> Result<Self, MapDomainError> {
-        let lower =
-            austen_lib::gen_dsl::passes::term_bounds::lower_bound_opt(var, var_bt, permission)
-                .ok_or(MapDomainError::Unsupported)?;
-        let upper =
-            austen_lib::gen_dsl::passes::term_bounds::upper_bound_opt(var, var_bt, permission)
-                .ok_or(MapDomainError::Unsupported)?;
-        if lower.bt != *var_bt
-            || upper.bt != *var_bt
-            || lower.free_vars().contains(var)
-            || upper.free_vars().contains(var)
-        {
-            return Err(MapDomainError::Unsupported);
-        }
         let lo = endpoint_value(&lower, ctx).ok_or(MapDomainError::Unevaluatable)?;
         let inclusive_hi = endpoint_value(&upper, ctx).ok_or(MapDomainError::Unevaluatable)?;
         let hi = inclusive_hi
@@ -108,7 +144,7 @@ impl MapPlan {
         let nonempty = explicit_candidates
             .iter()
             .cloned()
-            .map(|key| Self::permission_at(permission, var, key))
+            .map(|key| substitute_var(permission, var, key))
             .reduce(|left, right| bool_binop(BinOp::Or, left, right))
             .unwrap_or_else(|| IndexTerm::boolean(false));
         Ok(Self {
@@ -116,16 +152,18 @@ impl MapPlan {
             upper,
             nonempty,
             length_constraint: IndexTerm::boolean(true),
+            key_bt: var_bt.clone(),
             candidates: Candidates::Explicit(explicit_candidates),
+            exact_bounds: None,
         })
     }
 
-    pub(crate) fn lower(&self) -> &IndexTerm {
-        &self.lower
+    pub(crate) fn lower(&self) -> IndexTerm {
+        IndexTerm::cast(self.key_bt.clone(), self.lower.clone())
     }
 
-    pub(crate) fn upper(&self) -> &IndexTerm {
-        &self.upper
+    pub(crate) fn upper(&self) -> IndexTerm {
+        IndexTerm::cast(self.key_bt.clone(), self.upper.clone())
     }
 
     pub(crate) fn nonempty(&self) -> &IndexTerm {
@@ -138,31 +176,71 @@ impl MapPlan {
 
     pub(crate) fn candidate_count(&self) -> usize {
         match &self.candidates {
-            Candidates::Contiguous(count) => *count,
+            Candidates::Contiguous(count) | Candidates::Mathematical(count) => *count,
             Candidates::Explicit(keys) => keys.len(),
         }
     }
 
     pub(crate) fn is_contiguous(&self) -> bool {
-        matches!(self.candidates, Candidates::Contiguous(_))
+        !matches!(self.candidates, Candidates::Explicit(_))
     }
 
-    pub(crate) fn candidate(&self, offset: usize) -> Result<IndexTerm, MapDomainError> {
+    pub(crate) fn integer_quantifier_pool(
+        &self,
+        max_array_length: usize,
+    ) -> Option<(&SymbolicMapBounds, Vec<IndexTerm>)> {
+        let Candidates::Contiguous(count) = self.candidates else {
+            return None;
+        };
+        if self.key_bt != BaseType::Integer
+            || count != max_array_length.max(1)
+            || count > austen_lib::gen_dsl::passes::DEFAULT_MAX_ARRAY_LENGTH
+        {
+            return None;
+        }
+        let bounds = self.exact_bounds.as_ref()?;
+        if !matches!(self.lower.term, Term::Const(Const::Z(_))) {
+            return None;
+        }
+        let keys = (0..count).map(|offset| self.candidate(offset).ok());
+        Some((bounds, keys.collect::<Option<_>>()?))
+    }
+
+    fn candidate(&self, offset: usize) -> Result<IndexTerm, MapDomainError> {
+        match &self.candidates {
+            Candidates::Explicit(keys) => Ok(keys[offset].clone()),
+            _ if offset == 0 => Ok(self.lower.clone()),
+            _ => offset_from(self.lower.clone(), offset, &self.lower.bt),
+        }
+    }
+
+    pub(crate) fn candidate_at(
+        &self,
+        offset: usize,
+        permission: &IndexTerm,
+        var: &Sym,
+    ) -> Result<(IndexTerm, IndexTerm), MapDomainError> {
         if offset >= self.candidate_count() {
             return Err(MapDomainError::TooLarge {
                 lo: 0,
                 hi: i128::try_from(offset).unwrap_or(i128::MAX),
             });
         }
-        match &self.candidates {
-            Candidates::Explicit(keys) => Ok(keys[offset].clone()),
-            Candidates::Contiguous(_) if offset == 0 => Ok(self.lower.clone()),
-            Candidates::Contiguous(_) => offset_from(self.lower.clone(), offset, &self.lower.bt),
+        let candidate = self.candidate(offset)?;
+        if matches!(self.candidates, Candidates::Mathematical(_)) {
+            let key = IndexTerm::cast(self.key_bt.clone(), candidate.clone());
+            Ok((key, IndexTerm::le(candidate, self.upper.clone())))
+        } else {
+            let membership = substitute_var(permission, var, candidate.clone());
+            Ok((candidate, membership))
         }
     }
+}
 
-    pub(crate) fn permission_at(permission: &IndexTerm, var: &Sym, key: IndexTerm) -> IndexTerm {
-        substitute_var(permission, var, key)
+fn integer_ite(cond: IndexTerm, then_: IndexTerm, else_: IndexTerm) -> IndexTerm {
+    IndexTerm {
+        term: Term::Ite(Box::new(cond), Box::new(then_), Box::new(else_)),
+        bt: BaseType::Integer,
     }
 }
 
@@ -184,6 +262,11 @@ fn effective_upper(bounds: &SymbolicMapBounds, bt: &BaseType) -> Result<IndexTer
 }
 
 fn offset_from(base: IndexTerm, offset: usize, bt: &BaseType) -> Result<IndexTerm, MapDomainError> {
+    if *bt == BaseType::Integer
+        && let Term::Const(Const::Z(value)) = &base.term
+    {
+        return IndexTerm::num_lit(value + offset, bt).ok_or(MapDomainError::Unevaluatable);
+    }
     let offset = offset_literal(offset, bt).ok_or(MapDomainError::Unevaluatable)?;
     Ok(binop(BinOp::Add, base, offset, bt))
 }
@@ -198,7 +281,7 @@ fn offset_literal(offset: usize, bt: &BaseType) -> Option<IndexTerm> {
     IndexTerm::num_lit(value, bt)
 }
 
-fn binop(op: BinOp, left: IndexTerm, right: IndexTerm, bt: &BaseType) -> IndexTerm {
+pub(crate) fn binop(op: BinOp, left: IndexTerm, right: IndexTerm, bt: &BaseType) -> IndexTerm {
     IndexTerm {
         term: Term::Binop(op, Box::new(left), Box::new(right)),
         bt: bt.clone(),
@@ -248,15 +331,14 @@ fn numeric_endpoints(bounds: &SymbolicMapBounds, ctx: &GenModule) -> (Option<i12
 }
 
 fn potential_count(
-    bounds: &SymbolicMapBounds,
+    endpoints: (Option<i128>, Option<i128>),
     bt: &BaseType,
-    ctx: &GenModule,
     max_array_length: usize,
 ) -> usize {
     let cap = type_cardinality(bt)
         .unwrap_or(max_array_length)
         .min(max_array_length);
-    let count = match numeric_endpoints(bounds, ctx) {
+    let count = match endpoints {
         (Some(lower), Some(upper)) => upper.checked_sub(lower).and_then(|n| n.checked_add(1)),
         (None, Some(upper)) if matches!(bt, BaseType::Bits(Sign::Unsigned, _)) => {
             upper.checked_add(1)

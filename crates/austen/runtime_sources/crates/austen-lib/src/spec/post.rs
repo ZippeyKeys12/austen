@@ -1,4 +1,4 @@
-use crate::gen_dsl::{BaseType, IndexTerm, Sctype, Sym, SymbolicMapBounds, symbolic_map_bounds};
+use crate::gen_dsl::{BaseType, IndexTerm, Sctype, Sym, SymbolicMapDomain, symbolic_map_domain};
 use serde::{Deserialize, Serialize};
 
 use crate::spec::{Clause, ClauseShapeError, PredicateDef};
@@ -49,8 +49,9 @@ pub fn check_quantified_request<'a>(
 pub fn check_quantified_permission(
     permission: &IndexTerm,
     q: &Sym,
-) -> Result<SymbolicMapBounds, OracleSupportDefect> {
-    symbolic_map_bounds(permission, q)
+    index_bt: &BaseType,
+) -> Result<SymbolicMapDomain, OracleSupportDefect> {
+    symbolic_map_domain(permission, q, index_bt)
         .map_err(|_| OracleSupportDefect::QuantifiedPermissionNotFinite)
 }
 

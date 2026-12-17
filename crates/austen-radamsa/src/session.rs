@@ -1,18 +1,16 @@
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use austen_lib::wire::{AustenInput, EXTERNAL_INPUT_BYTES};
 
 use austen_lib::tools::discovery::{Discovery, NotFound, Tier};
-#[cfg(unix)]
-use austen_lib::tools::process::CampaignProcessGroup;
 use austen_lib::tools::process::{
-    CampaignChild, GRACE, POLL_SLEEP, configure_campaign_process_group, stop_unverified,
+    BoundedOutputError, CampaignChild, GRACE, POLL_SLEEP, bounded_output,
+    configure_campaign_process_group,
 };
 
 pub const RADAMSA_ENV: &str = "AUSTEN_RADAMSA";
@@ -366,144 +364,32 @@ fn validate_seed_directory(path: &Path) -> Result<(), RadamsaError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ProbeStream {
-    Stdout,
-    Stderr,
-}
-
-impl ProbeStream {
-    const fn name(self) -> &'static str {
-        match self {
-            ProbeStream::Stdout => "stdout",
-            ProbeStream::Stderr => "stderr",
-        }
-    }
-}
-
-type ProbeCapture = (ProbeStream, io::Result<Vec<u8>>);
-
-fn capture_probe<R: Read + Send + 'static>(
-    reader: R,
-    stream: ProbeStream,
-    tx: mpsc::Sender<ProbeCapture>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = reader
-            .take((VERSION_STREAM_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = tx.send((stream, result));
-    })
-}
-
 fn probe_version(path: &Path) -> Result<(), RadamsaError> {
     let deadline = Instant::now()
         .checked_add(VERSION_TIMEOUT)
         .ok_or(RadamsaError::ClockOverflow)?;
-    let mut child = loop {
-        let mut command = Command::new(path);
-        command
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_campaign_process_group(&mut command);
-        match command.spawn() {
-            Ok(child) => break child,
-            Err(source) if executable_busy(&source) && Instant::now() < deadline => {
-                thread::sleep(POLL_SLEEP);
-            }
-            Err(source) => {
-                return Err(io_at("start the Radamsa version probe", path, source));
-            }
-        }
-    };
-    let stdout = child
-        .stdout
-        .take()
-        .expect("piped Radamsa stdout is available");
-    let stderr = child
-        .stderr
-        .take()
-        .expect("piped Radamsa stderr is available");
-    let (tx, rx) = mpsc::channel();
-    let stdout_thread = capture_probe(stdout, ProbeStream::Stdout, tx.clone());
-    let stderr_thread = capture_probe(stderr, ProbeStream::Stderr, tx);
-    let mut status = None;
-    let mut stdout = None;
-    let mut stderr = None;
+    let mut command = Command::new(path);
+    command.arg("--version");
+    let output = bounded_output(&mut command, deadline, VERSION_STREAM_BYTES)
+        .map_err(|error| probe_error(path, error))?;
+    validate_version_output(path, output.status, &output.stdout, &output.stderr)
+}
 
-    let outcome = 'probe: loop {
-        while let Ok((stream, result)) = rx.try_recv() {
-            match result {
-                Ok(bytes) if bytes.len() > VERSION_STREAM_BYTES => {
-                    break 'probe Err(RadamsaError::VersionOutputTooLarge {
-                        path: path.to_path_buf(),
-                        stream: stream.name(),
-                    });
-                }
-                Ok(bytes) => match stream {
-                    ProbeStream::Stdout => stdout = Some(bytes),
-                    ProbeStream::Stderr => stderr = Some(bytes),
-                },
-                Err(source) => {
-                    break 'probe Err(io_at("read Radamsa version output", path, source));
-                }
-            }
+fn probe_error(path: &Path, error: BoundedOutputError) -> RadamsaError {
+    match error {
+        BoundedOutputError::Spawn(source) => io_at("start the Radamsa version probe", path, source),
+        BoundedOutputError::Read(source) => io_at("read Radamsa version output", path, source),
+        BoundedOutputError::Wait(source) => {
+            io_at("wait for the Radamsa version probe", path, source)
         }
-        if status.is_none() && stdout.is_some() && stderr.is_some() {
-            match child.try_wait() {
-                Ok(found) => status = found,
-                Err(source) => {
-                    break Err(io_at("wait for the Radamsa version probe", path, source));
-                }
-            }
-        }
-        if let (Some(status), Some(stdout), Some(stderr)) =
-            (status, stdout.as_ref(), stderr.as_ref())
-        {
-            break validate_version_output(path, status, stdout, stderr);
-        }
-        if Instant::now() >= deadline {
-            break Err(RadamsaError::VersionTimeout {
-                path: path.to_path_buf(),
-            });
-        }
-        thread::sleep(POLL_SLEEP);
-    };
-
-    if outcome.is_err() && status.is_none() {
-        abort_probe(&mut child);
-    } else {
-        let _ = stdout_thread.join();
-        let _ = stderr_thread.join();
+        BoundedOutputError::TooLarge(stream) => RadamsaError::VersionOutputTooLarge {
+            path: path.to_path_buf(),
+            stream: stream.name(),
+        },
+        BoundedOutputError::TimedOut => RadamsaError::VersionTimeout {
+            path: path.to_path_buf(),
+        },
     }
-    outcome
-}
-
-#[cfg(unix)]
-fn executable_busy(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(libc::ETXTBSY)
-}
-
-#[cfg(not(unix))]
-fn executable_busy(_error: &io::Error) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn abort_probe(child: &mut Child) {
-    if let Ok(group) = CampaignProcessGroup::of(child) {
-        let _ = group.signal(libc::SIGKILL);
-    }
-    stop_unverified(child);
-}
-
-#[cfg(not(unix))]
-fn abort_probe(child: &mut Child) {
-    stop_unverified(child);
 }
 
 fn validate_version_output(

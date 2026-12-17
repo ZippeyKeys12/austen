@@ -5,9 +5,9 @@ use std::{sync::Arc, time::Instant};
 
 use austen_lib::gen_dsl::passes::PassProfile;
 use austen_lib::gen_dsl::{
-    ChoiceTree, Entropy, EntropyBacked, Evaluator, GenFailure, GenModule, GenModuleError, GenTerm,
-    Incoming, ProduceCx, RejectReason, RejectTally, RejectingProducer, Rng, TreeProducer,
-    gen_term_watermark,
+    AttemptOutcome, ChoiceTree, Entropy, EntropyBacked, Evaluator, GenFailure, GenModule,
+    GenModuleError, GenTerm, Incoming, ProduceCx, RejectReason, RejectTally, RejectingProducer,
+    Rng, TreeProducer, gen_term_watermark,
 };
 
 pub mod decode;
@@ -19,7 +19,7 @@ mod strategy;
 
 pub use austen_lib::gen_dsl::smt;
 
-pub use path::{DrawVar, ResourceClaim, SymbolicPath};
+pub use path::{DrawVar, PathFact, ResourceClaim, SymbolicPath};
 pub use query::Outcome;
 pub use smt::SolverConfig;
 
@@ -44,6 +44,7 @@ pub struct Darcy<R> {
     module: Arc<GenModule>,
     validation: Validation,
     incoming: Incoming,
+    write_spans: austen_lib::gen_dsl::WriteSpans,
     max_size: u64,
     generator_timeout: Option<std::time::Duration>,
     max_attempts: u32,
@@ -75,6 +76,7 @@ impl<R: Rng> Darcy<R> {
         Ok(Self {
             module,
             validation: Validation::Production,
+            write_spans: austen_lib::gen_dsl::WriteSpans::new(&incoming),
             incoming,
             max_size: DEFAULT_MAX_SIZE,
             generator_timeout: None,
@@ -83,6 +85,7 @@ impl<R: Rng> Darcy<R> {
             solver: SolverConfig {
                 timeout: Some(DEFAULT_SOLVE_TIMEOUT),
                 memory_max_mb: Some(DEFAULT_SOLVE_MEMORY_MB),
+                work_limit: None,
             },
             strategies,
             rng,
@@ -113,7 +116,6 @@ impl<R: Rng> Darcy<R> {
         self
     }
 
-    #[must_use]
     pub fn with_generator_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.generator_timeout = timeout;
         self
@@ -149,7 +151,8 @@ impl<R: Rng> Darcy<R> {
         sym_seed: u64,
         deadline: Option<std::time::Instant>,
         evaluator: &Evaluator<'_>,
-    ) -> Result<Option<ChoiceTree>, GenFailure> {
+        stop: &dyn Fn() -> bool,
+    ) -> Result<AttemptOutcome<ChoiceTree>, GenFailure> {
         let setup = path::Setup {
             term,
             ctx: &self.module,
@@ -164,17 +167,23 @@ impl<R: Rng> Darcy<R> {
                 sym_seed,
                 &mut self.rng,
                 &self.site_index,
-                evaluator,
+                &self.write_spans,
+                path::Request { evaluator, stop },
             )
         });
         let (gathered, precheck) = match gathered {
             Ok(g) => g,
             Err(path::Stop::Hard(f)) => return Err(f),
+            Err(path::Stop::Interrupted) => return Ok(AttemptOutcome::Interrupted),
             Err(path::Stop::Reject(r)) => {
                 self.rejects.bump(r);
-                return Ok(None);
+                return Ok(AttemptOutcome::Rejected);
             }
         };
+
+        if stop() {
+            return Ok(AttemptOutcome::Interrupted);
+        }
 
         let mut unsupported_site = None;
         let mut query_measurement = None;
@@ -198,7 +207,7 @@ impl<R: Rng> Darcy<R> {
                 policy.observe_redraw(redraw);
                 if redraw {
                     self.rejects.bump(RejectReason::AssertUnevaluatable);
-                    return Ok(None);
+                    return Ok(AttemptOutcome::Rejected);
                 }
             }
             let wmax = self.rng.decide(&mut || policy.choose_wmax());
@@ -212,7 +221,7 @@ impl<R: Rng> Darcy<R> {
                 query::solve_with_engine(
                     &gathered,
                     &self.module,
-                    &self.incoming,
+                    &self.write_spans,
                     &self.solver,
                     engine,
                     &mut unsupported_site,
@@ -224,6 +233,9 @@ impl<R: Rng> Darcy<R> {
                 smt::MaxSatEngine::WMax => "darcy:query-wmax",
             };
             self.timings.entry(phase).or_default().observe(elapsed);
+            if stop() {
+                return Ok(AttemptOutcome::Interrupted);
+            }
             query_measurement = Some((profile, engine, started));
             outcome
         };
@@ -236,7 +248,7 @@ impl<R: Rng> Darcy<R> {
                 if let Some(site) = &unsupported_site {
                     austen_lib::gen_dsl::SiteIndex::count(&mut self.sites, site, false);
                 }
-                return Ok(None);
+                return Ok(AttemptOutcome::Rejected);
             }
         };
 
@@ -244,13 +256,13 @@ impl<R: Rng> Darcy<R> {
             Outcome::Unsat => {
                 self.observe_query(query_measurement, true);
                 self.rejects.bump(RejectReason::PathUnsat);
-                Ok(None)
+                Ok(AttemptOutcome::Rejected)
             }
             Outcome::Unknown { reason } => {
                 self.observe_query(query_measurement, false);
                 tracing::debug!(target: "austen::darcy", ?reason, "the solver gave up");
                 self.rejects.bump(RejectReason::SolverUnknown);
-                Ok(None)
+                Ok(AttemptOutcome::Rejected)
             }
             Outcome::Model(model) => {
                 let decoded = timed(&mut self.timings, "darcy:concretize", || {
@@ -288,7 +300,7 @@ impl<R: Rng> Darcy<R> {
                             self.strategies[profile].observe_repair_model(true);
                         }
                         self.last_owned_bytes = bytes;
-                        Ok(Some(tree))
+                        Ok(AttemptOutcome::Accepted(tree))
                     }
                     Err(e) => match e.structural() {
                         Ok(hard) => Err(hard),
@@ -300,7 +312,7 @@ impl<R: Rng> Darcy<R> {
                             }
                             tracing::debug!(target: "austen::darcy", error = %e, "the model could not be materialised");
                             self.rejects.bump(RejectReason::ModelInvalid);
-                            Ok(None)
+                            Ok(AttemptOutcome::Rejected)
                         }
                     },
                 }
@@ -311,7 +323,7 @@ impl<R: Rng> Darcy<R> {
     fn observe_query(
         &mut self,
         measurement: Option<(usize, smt::MaxSatEngine, Instant)>,
-        useful: bool,
+        use_measured_cost: bool,
     ) {
         if let Some((profile, engine, started)) = measurement {
             let elapsed = started.elapsed();
@@ -325,7 +337,7 @@ impl<R: Rng> Darcy<R> {
                 .timeout
                 .filter(|timeout| !timeout.is_zero())
                 .unwrap_or(DEFAULT_SOLVE_TIMEOUT);
-            self.strategies[profile].observe(engine, elapsed, useful, failure_cost);
+            self.strategies[profile].observe(engine, elapsed, use_measured_cost, failure_cost);
         }
     }
 }
@@ -364,25 +376,22 @@ impl<R: Rng> TreeProducer for Darcy<R> {
         term: &GenTerm,
         cx: ProduceCx<'_, '_>,
     ) -> Result<Option<ChoiceTree>, GenFailure> {
-        let ProduceCx { evaluator, stop } = cx;
         self.timings.clear();
         self.sites.clear();
         self.last_owned_bytes = 0;
-        if stop() {
-            return Ok(None);
-        }
-        if self.max_attempts == 0 {
-            return Err(GenFailure::RetriesExhausted { attempts: 0 });
-        }
         let module = Arc::clone(&self.module);
-        let (root_size, evaluator) = austen_lib::gen_dsl::request_evaluator(
+        let Some((root_size, evaluator)) = austen_lib::gen_dsl::begin_request(
             term,
             &module,
             &self.incoming,
-            evaluator,
+            cx,
+            self.max_attempts,
             &mut self.rng,
             self.max_size,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         let sym_seed = gen_term_watermark(term, &self.module);
         let root_size = root_size.or(evaluator.size()).unwrap_or_else(|| {
             austen_lib::gen_dsl::TestCaseSize::sample_uniform(&mut self.rng, self.max_size)
@@ -390,21 +399,8 @@ impl<R: Rng> TreeProducer for Darcy<R> {
         let deadline = self
             .generator_timeout
             .map(|d| std::time::Instant::now() + d);
-        for attempt in 0..self.max_attempts {
-            if stop() {
-                return Ok(None);
-            }
-            if attempt > 0 && deadline.is_some_and(|at| std::time::Instant::now() >= at) {
-                break;
-            }
-            if let Some(tree) =
-                self.attempt_with_evaluator(term, root_size, sym_seed, deadline, &evaluator)?
-            {
-                return Ok(Some(tree));
-            }
-        }
-        Err(GenFailure::RetriesExhausted {
-            attempts: self.max_attempts,
+        austen_lib::gen_dsl::retry_attempts(self.max_attempts, deadline, cx.stop, |_| {
+            self.attempt_with_evaluator(term, root_size, sym_seed, deadline, &evaluator, cx.stop)
         })
     }
 }

@@ -119,3 +119,10 @@ fn unit_return() -> GenTerm {
 fn is_unit_return(term: &GenTerm) -> bool {
     matches!(&term.term, GenTermKind::Return(it) if *it == IndexTerm::unit())
 }
+
+pub(super) fn is_write_fragment(mut term: &GenTerm) -> bool {
+    while let GenTermKind::Scope { body, .. } = &term.term {
+        term = body;
+    }
+    matches!(&term.term, GenTermKind::WriteChoice { rest, .. } if is_unit_return(rest))
+}

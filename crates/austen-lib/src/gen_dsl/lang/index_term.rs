@@ -151,6 +151,7 @@ pub enum Term {
     ArrayShift {
         base: Box<IndexTerm>,
         ct: Sctype,
+        #[serde(deserialize_with = "uintptr_index")]
         index: Box<IndexTerm>,
     },
     CopyAllocId {
@@ -183,6 +184,22 @@ pub enum Term {
     CnSome(Box<IndexTerm>),
     IsSome(Box<IndexTerm>),
     GetOpt(Box<IndexTerm>),
+}
+
+fn uintptr_index<'de, D>(deserializer: D) -> Result<Box<IndexTerm>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let index = Box::<IndexTerm>::deserialize(deserializer)?;
+    let required = crate::gen_dsl::lang::make_term::uintptr_bt();
+    if index.bt != required {
+        return Err(serde::de::Error::custom(format_args!(
+            "ArrayShift index has type {:?}, but {required:?} (uintptr_t) is required; \
+             cast the index explicitly",
+            index.bt
+        )));
+    }
+    Ok(index)
 }
 
 impl Term {

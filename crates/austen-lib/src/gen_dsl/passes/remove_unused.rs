@@ -2,20 +2,18 @@ use crate::gen_dsl::lang::gen_term::{GenTerm, GenTermKind};
 use crate::gen_dsl::lang::logical_constraint::LogicalConstraint;
 
 fn contains_constraint(gt: &GenTerm) -> bool {
-    match &gt.term {
+    gt.pre_order().any(constrains)
+}
+
+fn constrains(node: &GenTerm) -> bool {
+    match &node.term {
         GenTermKind::Arbitrary | GenTermKind::Return(_) => false,
         GenTermKind::WriteChoice { .. } | GenTermKind::Asgn { .. } | GenTermKind::Assert { .. } => {
             true
         }
         GenTermKind::Call { .. } => true,
-        GenTermKind::LetStar { value, rest, .. } => {
-            contains_constraint(value) || contains_constraint(rest)
-        }
-        GenTermKind::Ite { then_, else_, .. } => {
-            contains_constraint(then_) || contains_constraint(else_)
-        }
-        GenTermKind::Map { body, .. } => contains_constraint(body),
-        GenTermKind::Scope { body, .. } => contains_constraint(body),
+        GenTermKind::LetStar { .. } | GenTermKind::Ite { .. } | GenTermKind::Map { .. } => false,
+        GenTermKind::Scope { .. } => false,
     }
 }
 

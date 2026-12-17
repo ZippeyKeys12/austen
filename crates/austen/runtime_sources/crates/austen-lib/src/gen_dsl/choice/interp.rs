@@ -1,4 +1,5 @@
 use crate::gen_dsl::choice::tree::ChoiceTree;
+use crate::gen_dsl::dsl::{base_type_text, c_type_text, sym_text};
 use crate::gen_dsl::lang::base_type::BaseType;
 use crate::gen_dsl::lang::env::Env;
 use crate::gen_dsl::lang::eval::eval_in;
@@ -7,6 +8,7 @@ use crate::gen_dsl::lang::gen_term::GenTerm;
 use crate::gen_dsl::lang::gen_term::GenTermKind;
 use crate::gen_dsl::lang::sctype::Sctype;
 use crate::gen_dsl::lang::sym::Sym;
+use crate::gen_dsl::rand_like::MAX_SIZE_LIMIT;
 use crate::gen_dsl::{
     DefaultTypes, Entropy, Evaluator, GenCallError, Incoming, RejectTally, Rng, TestCaseSize,
 };
@@ -119,11 +121,62 @@ pub fn request_evaluator<'a, R: Rng + ?Sized>(
     let evaluator = match supplied {
         Some(source) => source.for_module(module),
         None => {
-            let size = root_size.unwrap_or_else(|| TestCaseSize::sample_uniform(rng, max_size));
+            let size = root_size.unwrap_or_else(|| {
+                TestCaseSize::sample_uniform(rng, max_size.clamp(1, MAX_SIZE_LIMIT))
+            });
             Evaluator::sampled(module, size, rng.next_u64(), &DefaultTypes::new())?
         }
     };
     Ok((root_size, evaluator))
+}
+
+pub fn begin_request<'a, R: Rng + ?Sized>(
+    term: &GenTerm,
+    module: &'a GenModule,
+    incoming: &Incoming,
+    cx: ProduceCx<'a, '_>,
+    max_attempts: u32,
+    rng: &mut R,
+    max_size: u64,
+) -> Result<Option<(Option<TestCaseSize>, Evaluator<'a>)>, GenFailure> {
+    if (cx.stop)() {
+        return Ok(None);
+    }
+    if max_attempts == 0 {
+        return Err(GenFailure::RetriesExhausted { attempts: 0 });
+    }
+    request_evaluator(term, module, incoming, cx.evaluator, rng, max_size).map(Some)
+}
+
+#[derive(Debug)]
+pub enum AttemptOutcome<T> {
+    Accepted(T),
+    Rejected,
+    Interrupted,
+}
+
+pub fn retry_attempts<T>(
+    max_attempts: u32,
+    deadline: Option<std::time::Instant>,
+    stop: &dyn Fn() -> bool,
+    mut attempt: impl FnMut(u32) -> Result<AttemptOutcome<T>, GenFailure>,
+) -> Result<Option<T>, GenFailure> {
+    for index in 0..max_attempts {
+        if stop() {
+            return Ok(None);
+        }
+        if index > 0 && deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            return Err(GenFailure::RetriesExhausted { attempts: index });
+        }
+        match attempt(index)? {
+            AttemptOutcome::Accepted(result) => return Ok(Some(result)),
+            AttemptOutcome::Rejected => {}
+            AttemptOutcome::Interrupted => return Ok(None),
+        }
+    }
+    Err(GenFailure::RetriesExhausted {
+        attempts: max_attempts,
+    })
 }
 
 pub trait RejectingProducer: TreeProducer {
@@ -216,21 +269,21 @@ pub enum GenFailure {
     Default(#[from] crate::gen_dsl::DefaultError),
     #[error("no valid tree after {attempts} attempts")]
     RetriesExhausted { attempts: u32 },
-    #[error("no byte size for C type {ct:?}")]
+    #[error("no byte size for C type `{}`", c_type_text(.ct))]
     UnsizedCtype { ct: Sctype },
-    #[error("no scalar width for base type {bt:?}")]
+    #[error("no scalar width for base type `{}`", base_type_text(.bt))]
     UnsupportedBaseType { bt: BaseType },
     #[error("choice width {bits} is not representable")]
     UnrepresentableWidth { bits: u16 },
-    #[error("call to unknown generator {fsym:?}")]
+    #[error("call to unknown generator `{}`", sym_text(.fsym))]
     UnknownGenerator { fsym: Sym },
-    #[error("call to {fsym:?} passes {actual} args, definition takes {expected}")]
+    #[error("call to `{}` passes {actual} args, definition takes {expected}", sym_text(.fsym))]
     CallArityMismatch {
         fsym: Sym,
         expected: usize,
         actual: usize,
     },
-    #[error("root call to {fsym:?} supplies an invalid test-case size")]
+    #[error("root call to `{}` supplies an invalid test-case size", sym_text(.fsym))]
     InvalidTestCaseSize { fsym: Sym },
     #[error("map permission is not a recognized finite range")]
     UnsupportedMapDomain,

@@ -4,9 +4,9 @@ pub use factory::BennetFactory;
 use std::sync::Arc;
 
 use austen_lib::gen_dsl::{
-    ChoiceTree, Entropy, EntropyBacked, GenFailure, GenModule, GenModuleError, GenTerm, Incoming,
-    MarkedHeap, PrimitiveGenerator, ProduceCx, RejectingProducer, Rewind, Rng, TestCaseSize,
-    TreeProducer,
+    AttemptOutcome, ChoiceTree, Entropy, EntropyBacked, GenFailure, GenModule, GenModuleError,
+    GenTerm, Incoming, MarkedHeap, PrimitiveGenerator, ProduceCx, RejectingProducer, Rewind, Rng,
+    TestCaseSize, TreeProducer,
 };
 
 mod interp;
@@ -138,35 +138,27 @@ impl<R: Rng + Rewind> TreeProducer for Bennet<R> {
         term: &GenTerm,
         cx: ProduceCx<'_, '_>,
     ) -> Result<Option<ChoiceTree>, GenFailure> {
-        let ProduceCx { evaluator, stop } = cx;
+        let stop = cx.stop;
         self.last_owned_bytes = 0;
         self.sites.clear();
-        if stop() {
-            return Ok(None);
-        }
-        if self.max_attempts == 0 {
-            return Err(GenFailure::RetriesExhausted { attempts: 0 });
-        }
         let module = Arc::clone(&self.module);
-        let (root_size, evaluator) = austen_lib::gen_dsl::request_evaluator(
+        let Some((root_size, evaluator)) = austen_lib::gen_dsl::begin_request(
             term,
             &module,
             &self.incoming,
-            evaluator,
+            cx,
+            self.max_attempts,
             &mut self.rng,
             self.max_size,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         let deadline = self
             .generator_timeout
             .map(|d| std::time::Instant::now() + d);
         let capacity = interp::ownership_capacity(&self.incoming);
-        for attempt in 0..self.max_attempts {
-            if stop() {
-                return Ok(None);
-            }
-            if attempt > 0 && deadline.is_some_and(|at| std::time::Instant::now() >= at) {
-                break;
-            }
+        austen_lib::gen_dsl::retry_attempts(self.max_attempts, deadline, stop, |_| {
             let size = root_size
                 .or_else(|| evaluator.size())
                 .unwrap_or_else(|| TestCaseSize::sample_uniform(&mut self.rng, self.max_size));
@@ -201,15 +193,12 @@ impl<R: Rng + Rewind> TreeProducer for Bennet<R> {
                         att.heap.regions().iter().map(|region| region.size).sum();
                     let mut tree = ChoiceTree::new(root);
                     tree.defaults = evaluator.default_choices();
-                    return Ok(Some(tree));
+                    Ok(AttemptOutcome::Accepted(tree))
                 }
-                Err(Stop::Fail(_)) => continue,
-                Err(Stop::Hard(failure)) => return Err(failure),
-                Err(Stop::Interrupted) => return Ok(None),
+                Err(Stop::Fail(_)) => Ok(AttemptOutcome::Rejected),
+                Err(Stop::Hard(failure)) => Err(failure),
+                Err(Stop::Interrupted) => Ok(AttemptOutcome::Interrupted),
             }
-        }
-        Err(GenFailure::RetriesExhausted {
-            attempts: self.max_attempts,
         })
     }
 }

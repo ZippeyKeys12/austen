@@ -1,12 +1,13 @@
 use num_bigint::BigInt;
 
+use crate::gen_dsl::lang::call_graph::CallGraph;
 use crate::gen_dsl::lang::gen_def::GenDef;
-use crate::gen_dsl::lang::gen_module::{call_graph_of, transitive_closure};
+use crate::gen_dsl::lang::gen_module::call_graph_of;
 use crate::gen_dsl::lang::gen_term::{GenTerm, GenTermKind};
 use crate::gen_dsl::lang::index_term::{BinOp, IndexTerm, Term};
 use crate::gen_dsl::lang::logical_constraint::LogicalConstraint;
 use crate::gen_dsl::lang::make_term::uintptr_bt;
-use crate::gen_dsl::lang::sym::{Sym, SymGen, SymMap, SymSet};
+use crate::gen_dsl::lang::sym::{Sym, SymGen, SymMap};
 
 struct Sig {
     size: Sym,
@@ -14,8 +15,8 @@ struct Sig {
 }
 
 pub fn size_generators(defs: &mut [(Sym, GenDef)], syms: &mut SymGen) {
-    let reach = transitive_closure(&call_graph_of(defs));
-    let on_cycle = |name: &Sym| is_recursive_edge(&reach, name, name);
+    let edges = call_graph_of(defs);
+    let calls = CallGraph::new(&edges);
 
     let sigs: SymMap<Sig> = defs
         .iter()
@@ -26,7 +27,7 @@ pub fn size_generators(defs: &mut [(Sym, GenDef)], syms: &mut SymGen) {
             );
             let sig = Sig {
                 size: syms.fresh("size"),
-                rec: on_cycle(name).then(|| syms.fresh("rec_size")),
+                rec: calls.is_recursive(name).then(|| syms.fresh("rec_size")),
             };
             (name.clone(), sig)
         })
@@ -35,12 +36,9 @@ pub fn size_generators(defs: &mut [(Sym, GenDef)], syms: &mut SymGen) {
     for (name, def) in defs.iter_mut() {
         let own = &sigs[name];
         let body = std::mem::replace(&mut def.body, GenTerm::return_(IndexTerm::unit()));
-        let body = transform_gt(name, own, &sigs, &reach, body);
+        let body = transform_gt(name, own, &sigs, &calls, body);
         let governing = own.rec.as_ref().unwrap_or(&own.size);
-        def.body = GenTerm::assert(
-            LogicalConstraint::T(IndexTerm::lt(size_lit(0), size_var(governing))),
-            body,
-        );
+        def.body = GenTerm::assert(entry_assertion_on(governing), body);
         def.iargs.push((own.size.clone(), uintptr_bt()));
         if let Some(rec) = &own.rec {
             def.iargs.push((rec.clone(), uintptr_bt()));
@@ -50,51 +48,47 @@ pub fn size_generators(defs: &mut [(Sym, GenDef)], syms: &mut SymGen) {
     }
 }
 
-fn is_recursive_edge(reach: &SymMap<SymSet>, home: &Sym, callee: &Sym) -> bool {
-    reach.get(callee).is_some_and(|r| r.contains(home))
-}
-
 fn transform_gt(
     home: &Sym,
     own: &Sig,
     sigs: &SymMap<Sig>,
-    reach: &SymMap<SymSet>,
+    calls: &CallGraph<'_>,
     gt: GenTerm,
 ) -> GenTerm {
     let (term, bt) = gt.into_parts();
     let term = match term {
         GenTermKind::Ite { cond, then_, else_ } => GenTermKind::Ite {
             cond,
-            then_: Box::new(transform_gt(home, own, sigs, reach, *then_)),
-            else_: Box::new(transform_gt(home, own, sigs, reach, *else_)),
+            then_: Box::new(transform_gt(home, own, sigs, calls, *then_)),
+            else_: Box::new(transform_gt(home, own, sigs, calls, *else_)),
         },
         GenTermKind::Scope { name, body } => GenTermKind::Scope {
             name,
-            body: Box::new(transform_gt(home, own, sigs, reach, *body)),
+            body: Box::new(transform_gt(home, own, sigs, calls, *body)),
         },
         term => {
             let gt = GenTerm::from_parts(term, bt);
-            let n = count_recursive_calls(home, reach, &gt);
-            return size_calls(home, own, sigs, reach, n, gt);
+            let n = count_recursive_calls(home, calls, &gt);
+            return size_calls(home, own, sigs, calls, n, gt);
         }
     };
     GenTerm::from_parts(term, bt)
 }
 
-fn count_recursive_calls(home: &Sym, reach: &SymMap<SymSet>, gt: &GenTerm) -> usize {
+fn count_recursive_calls(home: &Sym, calls: &CallGraph<'_>, gt: &GenTerm) -> usize {
     match &gt.term {
         GenTermKind::Arbitrary | GenTermKind::Return(_) => 0,
-        GenTermKind::Call { fsym, .. } => usize::from(is_recursive_edge(reach, home, fsym)),
+        GenTermKind::Call { fsym, .. } => usize::from(calls.is_recursive_call(home, fsym)),
         GenTermKind::Asgn { rest, .. }
         | GenTermKind::Assert { rest, .. }
         | GenTermKind::WriteChoice { rest, .. }
         | GenTermKind::Map { body: rest, .. }
-        | GenTermKind::Scope { body: rest, .. } => count_recursive_calls(home, reach, rest),
+        | GenTermKind::Scope { body: rest, .. } => count_recursive_calls(home, calls, rest),
         GenTermKind::LetStar { value, rest, .. } => {
-            count_recursive_calls(home, reach, value) + count_recursive_calls(home, reach, rest)
+            count_recursive_calls(home, calls, value) + count_recursive_calls(home, calls, rest)
         }
         GenTermKind::Ite { then_, else_, .. } => {
-            count_recursive_calls(home, reach, then_).max(count_recursive_calls(home, reach, else_))
+            count_recursive_calls(home, calls, then_).max(count_recursive_calls(home, calls, else_))
         }
     }
 }
@@ -103,7 +97,7 @@ fn size_calls(
     home: &Sym,
     own: &Sig,
     sigs: &SymMap<Sig>,
-    reach: &SymMap<SymSet>,
+    calls: &CallGraph<'_>,
     n: usize,
     gt: GenTerm,
 ) -> GenTerm {
@@ -115,7 +109,7 @@ fn size_calls(
         if let Some(callee) = sigs.get(&fsym) {
             args.push(size_var(&own.size));
             if callee.rec.is_some() {
-                if is_recursive_edge(reach, home, &fsym) {
+                if calls.is_recursive_call(home, &fsym) {
                     let rec = own.rec.as_ref().expect(
                         "a recursive edge out of `home` puts `home` on a cycle, so it has a local size",
                     );
@@ -130,6 +124,15 @@ fn size_calls(
     });
     let Ok(gt) = out;
     gt
+}
+
+pub fn entry_assertion(def: &GenDef) -> Option<LogicalConstraint> {
+    let governing = def.rec_size_arg.as_ref().or(def.size_arg.as_ref())?;
+    Some(entry_assertion_on(governing))
+}
+
+fn entry_assertion_on(governing: &Sym) -> LogicalConstraint {
+    LogicalConstraint::T(IndexTerm::lt(size_lit(0), size_var(governing)))
 }
 
 fn size_var(sym: &Sym) -> IndexTerm {

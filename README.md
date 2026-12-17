@@ -121,17 +121,20 @@ austen test spec.json target.c --duration=30 --work=austen-run
 ```
 
 The sanity check reports potentially incomplete specifications without compiling or running the target.
-AustenTest builds a harness, generates inputs for thirty seconds, then validates retained inputs and reports coverage.
-Compilation and final analysis take additional time.
-Without `--duration`, testing continues until you press Ctrl-C.
-
+With `--duration=30`, all selected functions share 30 seconds of input generation and target execution.
+Building the harness, validating retained inputs, and reporting coverage take additional time.
+Without a time budget, testing continues until you press Ctrl-C.
 Findings are saved under `austen-run/crashes/`.
+
+Use `--function-duration=30` instead to give each selected function 30 seconds in source order.
+Per-function budgets require a single tree engine or a chain such as `bennet/darcy`.
+Use `--strict-duration` to discard inputs that finish generating after the deadline.
 
 Common options:
 
 | Option | Purpose |
 | --- | --- |
-| `--function=my_function` | Test one specified function by its original C name. |
+| `--function=f,g` | Select one or more functions by C name. Omit to test all functions. |
 | `--seed=7` | Use a reproducible generator seed. Otherwise AustenTest chooses and prints one. |
 | `--max-generator-size=100` | Set the maximum test-case size for tree generators. |
 | `--cflag=-Iinclude --cflag=-O2` | Pass compiler arguments for a C-source target. |
@@ -166,6 +169,10 @@ An explicit chain without a discard limit moves on after 100 exhausted requests 
 Commas select separate timed stages.
 Later byte-mutating engines reuse retained non-crashing inputs as seeds.
 
+The saved `run.sh` keeps the time budget when you change the selected functions.
+Changing engines clears `--function-duration` but keeps `--duration`.
+Set a new duration or stage budget to override the saved one, or use `--duration=0` to run until interrupted.
+
 Radamsa requires Radamsa 0.7.
 AFL++ and honggfuzz require their executables and matching instrumentation tools or runtimes.
 libFuzzer requires Clang and its compiler-rt runtime.
@@ -178,6 +185,10 @@ Exact-input execution and specification sanity checking also work without engine
 A crash or failed postcondition is a finding.
 A false precondition rejects a candidate without calling C.
 An unsupported check is inconclusive.
+
+The summary shows target calls, testing time, coverage, and the generator seed when available.
+For reproducible findings, AustenTest prints the saved input path and replay command.
+
 After independent validation and replay, retained inputs are organized under the work directory:
 
 | Directory | Contents |
@@ -231,7 +242,14 @@ austen test spec.json target.c --duration=30 \
 
 `--report` writes a JSON summary of outcomes, coverage, effective configuration, and tool provenance.
 An interrupted run exits with status 130 and still writes its report.
+When `budget` is `"function-seconds"`, `duration` gives the total budget across selected functions.
+`provenance.configuration.function_duration_seconds` gives the budget per function.
+
 Progress and diagnostics go to stderr.
+The terminal shows elapsed time, the time budget, target calls, calls per second, and crashes.
+Only inputs that reach C count as target calls.
+Use `--progress=never` for plain lines, `-v` for more detail, or `-q` for just the summary and fatal errors.
+
 `--events=events.jsonl` records structured lifecycle events.
 Use `--stats=all` for detailed generator statistics and `austen --help` for the complete option list.
 
@@ -253,6 +271,7 @@ macOS has forkserver limitations, and targets with tracked globals currently req
 Tree generators do not use observed coverage to steer generation.
 Delegated fuzzers use their own feedback loops.
 Top-level owned-array, datatype-valued, and mathematical-integer arbitrary draws are not currently supported by the producers.
+Finite maps support mathematical-integer indices when permissions specify both bounds.
 Darcy solver queries have time and memory limits.
 An unknown or cancelled query is a rejected candidate, never a proof.
 

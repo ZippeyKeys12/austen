@@ -46,17 +46,6 @@ impl Usage {
     }
 }
 
-fn find_struct<'a>(structs: &'a [(Sym, StructDef)], tag: &Sym) -> Option<&'a StructDef> {
-    structs.iter().find(|(s, _)| s == tag).map(|(_, d)| d)
-}
-
-pub(super) fn render(sym: &Sym) -> String {
-    match &sym.name {
-        Some(n) => n.clone(),
-        None => sym.num.to_string(),
-    }
-}
-
 fn analyze_it(sym: &Sym, it: &IndexTerm) -> Usage {
     let one = |t: &IndexTerm| analyze_it(sym, t);
     let two = |a: &IndexTerm, b: &IndexTerm| analyze_it(sym, a).merge(analyze_it(sym, b));
@@ -232,7 +221,7 @@ fn get_request(
     }
     Ok(match bt {
         BaseType::Struct(tag) => {
-            let def = find_struct(structs, tag)
+            let def = StructDef::find_in(structs, tag)
                 .ok_or_else(|| TransformError::UnknownStruct { tag: tag.clone() })?;
             struct_request(
                 sym,
@@ -338,10 +327,11 @@ fn rewrite_return(
             let BaseType::Struct(oarg_tag) = oarg else {
                 return Ok(unchanged(it, node_bt));
             };
-            let def =
-                find_struct(structs, oarg_tag).ok_or_else(|| TransformError::UnknownStruct {
+            let def = StructDef::find_in(structs, oarg_tag).ok_or_else(|| {
+                TransformError::UnknownStruct {
                     tag: oarg_tag.clone(),
-                })?;
+                }
+            })?;
             let Term::Struct(tag, members) = &it.term else {
                 return Ok(unchanged(it, node_bt));
             };
@@ -421,7 +411,7 @@ fn create_variant(
     gd: &GenDef,
     request: &PruneRequest,
 ) -> Result<GenDef, TransformError> {
-    let name_str = format!("{}_pruned{}", render(&gd.name), syms.watermark());
+    let name_str = format!("{}_pruned{}", gd.name.pp_string(), syms.watermark());
     let name = syms.fresh(&name_str);
     let oarg = modify_return_type(gd.oarg.clone(), request);
     let body = transform_body(structs, &gd.oarg, request, gd.body.clone())?;
@@ -623,27 +613,6 @@ fn update_call_sites(
     })
 }
 
-fn callees(gt: &GenTerm, out: &mut SymSet) {
-    match &gt.term {
-        GenTermKind::Arbitrary | GenTermKind::Return(_) => {}
-        GenTermKind::Call { fsym, .. } => {
-            out.insert(fsym.clone());
-        }
-        GenTermKind::Asgn { rest, .. }
-        | GenTermKind::WriteChoice { rest, .. }
-        | GenTermKind::Assert { rest, .. } => callees(rest, out),
-        GenTermKind::LetStar { value, rest, .. } => {
-            callees(value, out);
-            callees(rest, out);
-        }
-        GenTermKind::Ite { then_, else_, .. } => {
-            callees(then_, out);
-            callees(else_, out);
-        }
-        GenTermKind::Map { body, .. } | GenTermKind::Scope { body, .. } => callees(body, out),
-    }
-}
-
 pub fn prune_returns(
     defs: &[(Sym, GenDef)],
     structs: &[(Sym, StructDef)],
@@ -694,9 +663,7 @@ pub fn prune_returns(
         let inputs: SymSet = defs.iter().map(|(s, _)| s.clone()).collect();
         let outputs: SymSet = out.iter().map(|(s, _)| s.clone()).collect();
         for (_, gd) in &out {
-            let mut called = SymSet::new();
-            callees(&gd.body, &mut called);
-            for fsym in called {
+            for fsym in gd.body.callees() {
                 debug_assert!(
                     outputs.contains(&fsym) || !inputs.contains(&fsym),
                     "call to {fsym:?} no longer resolves after prune_returns"

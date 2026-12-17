@@ -187,21 +187,29 @@ pub fn wait_within(
     timeout: core::time::Duration,
 ) -> Option<std::io::Result<std::process::ExitStatus>> {
     let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let status = child.wait();
-        if status.is_err() {
-            let _ = child.kill();
-        }
-        let _ = tx.send(status);
-    });
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let child = &mut child;
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            let status = child.wait();
+            if status.is_err() {
+                let _ = child.kill();
+            }
+            let _ = tx.send(status);
+        })?;
 
-    match rx.recv_timeout(timeout) {
-        Ok(status) => Some(status),
-        Err(_) => {
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-            let _ = rx.recv();
-            None
-        }
-    }
+        Ok(match rx.recv_timeout(timeout) {
+            Ok(status) => Some(status),
+            Err(_) => {
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                let _ = rx.recv();
+                None
+            }
+        })
+    })
+    .unwrap_or_else(|source| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Some(Err(source))
+    })
 }

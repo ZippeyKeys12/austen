@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use austen_lib::driver::CoverageOutcome;
+use austen_lib::driver::{CoverageOutcome, DriverError, unsupported_warning};
 use austen_lib::observe::report::{
     Budget, CorpusReport, CoverageCorpus, CoverageDenominator, CoveragePoint, CoverageProvenance,
     CoverageReport, CoverageTiming, CrashesReport, ErrorReport, ExternalMode, ExternalReport,
     Findings, FindingsUnit, FunctionReport, FunctionSelector, Instrumentation, MemberReport,
     OracleReport, ReplayReport, RunReport, SCHEMA_VERSION, ShrinkReport, SiteReport, SizeReport,
     Stage, StageReport, Status, SuiteMinimizationPassReport, SuiteMinimizationReport,
-    SuiteOutcomeMinimizationReport, TimingReport,
+    SuiteOutcomeMinimizationReport, TimingReport, UnsupportedPathReport,
 };
 
 use crate::{EXIT_CRASHES, EXIT_FAILURE, Error, Trace, classify};
@@ -53,6 +53,7 @@ fn entropy_keys(
 fn budget_kind(actual: Option<austen_lib::Budget>, planned: Budget) -> Budget {
     match actual {
         Some(austen_lib::Budget::Seconds(_)) => Budget::Seconds,
+        Some(austen_lib::Budget::FunctionSeconds { .. }) => Budget::FunctionSeconds,
         Some(austen_lib::Budget::Unbounded) => Budget::Unbounded,
         Some(austen_lib::Budget::Tape) => Budget::Tape,
         Some(austen_lib::Budget::Build) => Budget::Build,
@@ -319,23 +320,26 @@ pub fn build(
     let error = outcome.err();
     let failure = error.map(|e| (classify(e), e));
     let report = outcome.ok();
-    let campaign = report.map(|r| &r.campaign).or_else(|| match error? {
-        Error::Driver(austen_lib::driver::DriverError::Campaign(
-            austen_lib::CampaignError::WithReport { report, .. },
-        )) => Some(report.as_ref()),
-        Error::Driver(austen_lib::driver::DriverError::StageFailed { merged, .. }) => {
-            merged.as_deref()
+    let (driver_error, unsupported) = match outcome {
+        Ok(run) => (None, run.unsupported.as_slice()),
+        Err(Error::Driver(error)) => {
+            let (error, unsupported) = error.split_unsupported();
+            (Some(error), unsupported)
         }
+        Err(_) => (None, &[][..]),
+    };
+    let campaign = report.map(|r| &r.campaign).or_else(|| match driver_error? {
+        DriverError::Campaign(austen_lib::CampaignError::WithReport { report, .. }) => {
+            Some(report.as_ref())
+        }
+        DriverError::StageFailed { merged, .. } => merged.as_deref(),
         _ => None,
     });
     let stages: Option<&[austen_lib::driver::StageOutcome]> = inv.multi_stage.then(|| {
         report
             .map(|r| r.stages.as_slice())
-            .unwrap_or_else(|| match error {
-                Some(Error::Driver(austen_lib::driver::DriverError::StageFailed {
-                    stages,
-                    ..
-                })) => stages.as_slice(),
+            .unwrap_or_else(|| match driver_error {
+                Some(DriverError::StageFailed { stages, .. }) => stages.as_slice(),
                 _ => &[],
             })
     });
@@ -346,7 +350,8 @@ pub fn build(
             .and_then(|r| r.entropy.as_ref())
             .or(trace.entropy.as_ref()),
     );
-    let budget = report.map(|r| r.budget);
+    let budget = report.and_then(|r| r.budget).or(trace.planned_budget);
+
     let snapshot_interval_ms = campaign.filter(|c| c.engine.is_some()).map(|c| {
         c.corpus_snapshot_interval
             .as_millis()
@@ -369,10 +374,8 @@ pub fn build(
             .or_else(|| trace.function.clone()),
         work: trace.work.clone(),
 
-        budget: Some(budget_kind(budget.flatten(), inv.planned_budget)),
-        duration: budget
-            .flatten()
-            .map_or(inv.planned_duration, austen_lib::Budget::seconds),
+        budget: Some(budget_kind(budget, inv.planned_budget)),
+        duration: budget.map_or(inv.planned_duration, austen_lib::Budget::seconds),
         seed,
         replay,
         engine: campaign.and_then(|c| c.engine).map(str::to_owned),
@@ -397,6 +400,10 @@ pub fn build(
         selected: tally.map(|t| t.selected),
         dispatched: tally.map(|t| t.dispatched),
         oracle: campaign.and_then(|c| c.oracle).map(oracle),
+        unsupported_paths: unsupported
+            .iter()
+            .filter_map(|path| UnsupportedPathReport::from_warning(&unsupported_warning(path)))
+            .collect(),
 
         crashes: campaign.map(|c| {
             if inv.multi_stage {

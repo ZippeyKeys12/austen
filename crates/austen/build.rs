@@ -5,6 +5,8 @@ use std::{
     process::Command,
 };
 
+use serde::Deserialize;
+
 #[allow(dead_code)]
 #[path = "src/stamp.rs"]
 mod stamp;
@@ -74,6 +76,32 @@ fn engine_cfg_aliases() {
     }
 }
 
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_root: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    manifest_path: PathBuf,
+    targets: Vec<Target>,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    kind: Option<String>,
+    path: Option<PathBuf>,
+}
+
 struct RuntimePackage {
     name: String,
     manifest: PathBuf,
@@ -104,31 +132,27 @@ fn locate_runtime(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
+    let metadata: Metadata = serde_json::from_slice(&output.stdout)
         .expect("parse cargo metadata for harness runtime workspace");
-    let manifest_path = |package: &serde_json::Value| {
-        PathBuf::from(package["manifest_path"].as_str().expect("manifest_path"))
-    };
-    let by_directory: HashMap<PathBuf, &serde_json::Value> = metadata["packages"]
-        .as_array()
-        .expect("metadata packages")
+    let by_directory: HashMap<PathBuf, &Package> = metadata
+        .packages
         .iter()
         .map(|package| {
-            let mut dir = manifest_path(package);
+            let mut dir = package.manifest_path.clone();
             dir.pop();
             (dir, package)
         })
         .collect();
     let harness = by_directory
         .iter()
-        .find(|(_, package)| package["name"] == "austen-harness")
+        .find(|(_, package)| package.name == "austen-harness")
         .ok_or_else(|| {
             format!(
                 "the workspace of {} has no package `austen-harness`",
                 manifest.display()
             )
         })?;
-    let harness_manifest = manifest_path(harness.1);
+    let harness_manifest = harness.1.manifest_path.clone();
     let mut pending = vec![harness.0.clone()];
     let mut visited = HashSet::new();
     let mut packages = Vec::new();
@@ -142,43 +166,36 @@ fn locate_runtime(
                 dir.display()
             )
         });
-        let targets = package["targets"].as_array().expect("package targets");
         let target_path = |kinds: &[&str]| {
-            targets
+            package
+                .targets
                 .iter()
                 .find(|target| {
-                    target["kind"].as_array().is_some_and(|declared| {
-                        declared
-                            .iter()
-                            .any(|kind| kind.as_str().is_some_and(|kind| kinds.contains(&kind)))
-                    })
+                    target
+                        .kind
+                        .iter()
+                        .any(|kind| kinds.contains(&kind.as_str()))
                 })
-                .map(|target| PathBuf::from(target["src_path"].as_str().expect("src_path")))
+                .map(|target| target.src_path.clone())
         };
         let mut src = target_path(&["lib", "rlib", "dylib", "cdylib", "staticlib"])
             .unwrap_or_else(|| panic!("runtime package {} has no library", dir.display()));
         src.pop();
         pending.extend(
-            package["dependencies"]
-                .as_array()
-                .expect("package dependencies")
+            package
+                .dependencies
                 .iter()
-                .filter(|dependency| dependency["kind"] != "dev")
-                .filter_map(|dependency| dependency["path"].as_str().map(PathBuf::from)),
+                .filter(|dependency| dependency.kind.as_deref() != Some("dev"))
+                .filter_map(|dependency| dependency.path.clone()),
         );
         packages.push(RuntimePackage {
-            name: package["name"].as_str().expect("package name").to_owned(),
-            manifest: manifest_path(package),
+            name: package.name.clone(),
+            manifest: package.manifest_path.clone(),
             src,
             build_script: target_path(&["custom-build"]),
         });
     }
-    let root = PathBuf::from(
-        metadata["workspace_root"]
-            .as_str()
-            .expect("metadata workspace_root"),
-    );
-    Ok((root, harness_manifest, packages))
+    Ok((metadata.workspace_root, harness_manifest, packages))
 }
 
 fn main() {
@@ -211,7 +228,7 @@ fn main() {
             println!("cargo:rerun-if-changed={}", build_script.display());
         }
         if package.name == "austen-lib" {
-            for module in ["gen_dsl", "spec", "wire", "lib.rs"] {
+            for module in ["gen_dsl", "spec", "wire", "lib.rs", "stable_tokens.rs"] {
                 println!(
                     "cargo:rerun-if-changed={}",
                     package.src.join(module).display()

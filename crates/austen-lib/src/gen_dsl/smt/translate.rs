@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::marker::PhantomData;
 use std::rc::Rc;
 
 use crate::gen_dsl::{
@@ -25,15 +27,145 @@ pub const EXP_EXPANSION_LIMIT: u128 = 4096;
 
 pub const MAX_TERM_DEPTH: usize = crate::gen_dsl::lang::eval::MAX_EVAL_DEPTH;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmtExpr {
     ast: Dynamic,
     bt: BaseType,
+    integer_origin: Option<Rc<IntegerOrigin>>,
+}
+
+impl fmt::Debug for SmtExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtExpr")
+            .field("ast", &self.ast)
+            .field("bt", &self.bt)
+            .finish()
+    }
+}
+
+enum IntegerOrigin {
+    Widened(WidenedBits),
+    Division(WidenedDivision),
+    Congruent {
+        depth: usize,
+        residue: IntegerResidue,
+    },
+}
+
+#[derive(Clone)]
+struct WidenedBits {
+    sign: Sign,
+    width: u16,
+    value: BV,
+}
+
+struct WidenedDivision {
+    op: BinOp,
+    dividend: WidenedBits,
+    divisor: BV,
+}
+
+enum IntegerResidue {
+    Negate(IntegerOperand),
+    Arithmetic(BinOp, IntegerOperand, IntegerOperand),
+    Modulo(IntegerOperand, u64),
+}
+
+struct IntegerOperand {
+    ast: Int,
+    origin: Option<Rc<IntegerOrigin>>,
+}
+
+type NarrowingCache = HashMap<(*const IntegerOrigin, u16), BV>;
+
+impl IntegerOperand {
+    fn depth(&self) -> usize {
+        match self.origin.as_deref() {
+            Some(IntegerOrigin::Congruent { depth, .. }) => *depth,
+            _ => 0,
+        }
+    }
+
+    fn to_bits(&self, width: u16, cache: &mut NarrowingCache) -> BV {
+        let Some(origin) = &self.origin else {
+            return BV::from_int(&self.ast, u32::from(width));
+        };
+        let key = (Rc::strong_count(origin) > 1).then_some((Rc::as_ptr(origin), width));
+        if let Some(bits) = key.and_then(|key| cache.get(&key)) {
+            return bits.clone();
+        }
+        let bits = match origin.as_ref() {
+            IntegerOrigin::Widened(bits) => bv_cast(bits.sign, bits.width, width, &bits.value),
+            IntegerOrigin::Division(division) => widened_division_to_bits(division, width),
+            IntegerOrigin::Congruent { residue, .. } => residue.to_bits(width, cache),
+        };
+        if let Some(key) = key {
+            cache.insert(key, bits.clone());
+        }
+        bits
+    }
+}
+
+impl IntegerResidue {
+    fn with_integer_ast(self, ast: Int) -> SmtExpr {
+        let depth = 1 + match &self {
+            Self::Negate(x) | Self::Modulo(x, _) => x.depth(),
+            Self::Arithmetic(_, x, y) => x.depth().max(y.depth()),
+        };
+        let integer_origin = (depth <= MAX_TERM_DEPTH).then(|| {
+            Rc::new(IntegerOrigin::Congruent {
+                depth,
+                residue: self,
+            })
+        });
+        SmtExpr {
+            ast: ast.into(),
+            bt: BaseType::Integer,
+            integer_origin,
+        }
+    }
+
+    fn to_bits(&self, width: u16, cache: &mut NarrowingCache) -> BV {
+        match self {
+            Self::Negate(x) => x.to_bits(width, cache).bvneg(),
+            Self::Arithmetic(op, x, y) => {
+                let x = x.to_bits(width, cache);
+                let y = y.to_bits(width, cache);
+                match op {
+                    BinOp::Add => x.bvadd(&y),
+                    BinOp::Sub => x.bvsub(&y),
+                    _ => x.bvmul(&y),
+                }
+            }
+            Self::Modulo(_, 0) => BV::from_u64(0, u32::from(width)),
+            Self::Modulo(dividend, exponent) => {
+                let kept = (*exponent).min(u64::from(width)) as u16;
+                let bits = dividend.to_bits(kept, cache);
+                bv_cast(Sign::Unsigned, kept, width, &bits)
+            }
+        }
+    }
 }
 
 impl SmtExpr {
     pub fn new(ast: Dynamic, bt: BaseType) -> Self {
-        SmtExpr { ast, bt }
+        SmtExpr {
+            ast,
+            bt,
+            integer_origin: None,
+        }
+    }
+
+    fn widen_bits(value: BV, sign: Sign, width: u16) -> Self {
+        Self {
+            ast: value.to_int(sign == Sign::Signed).into(),
+            bt: BaseType::Integer,
+            integer_origin: Some(Rc::new(IntegerOrigin::Widened(WidenedBits {
+                value,
+                sign,
+                width,
+            }))),
+        }
     }
 
     pub fn ast(&self) -> &Dynamic {
@@ -46,6 +178,16 @@ impl SmtExpr {
 
     pub fn bt(&self) -> &BaseType {
         &self.bt
+    }
+
+    pub fn equality(&self, other: &Self) -> Result<Bool, SmtError> {
+        check_type(&self.bt, &other.bt)?;
+        self.ast
+            .safe_eq(&other.ast)
+            .map_err(|_| SmtError::TypeMismatch {
+                expected: self.bt.clone(),
+                actual: other.bt.clone(),
+            })
     }
 
     pub fn expect_bool(&self) -> Result<Bool, SmtError> {
@@ -66,6 +208,13 @@ impl SmtExpr {
         self.ast.as_int().ok_or_else(|| SmtError::TypeMismatch {
             expected: BaseType::Integer,
             actual: self.bt.clone(),
+        })
+    }
+
+    fn into_integer(self) -> Result<IntegerOperand, SmtError> {
+        Ok(IntegerOperand {
+            ast: self.expect_int()?,
+            origin: self.integer_origin,
         })
     }
 
@@ -131,13 +280,42 @@ impl<'a> Env<'a> {
 
 pub struct Translator<'p> {
     sorts: Sorts<'p>,
+    lower_finite_integers: bool,
     declared: BTreeMap<Sym, Rc<RecFuncDecl>>,
     input_defaults: BTreeMap<BaseType, SmtExpr>,
     default_parameters: BTreeMap<BaseType, SmtExpr>,
     function_defaults: BTreeMap<Sym, std::collections::BTreeSet<BaseType>>,
     binders: u64,
     depth: usize,
+    observation: Option<ObserveApplications>,
     layouts: BTreeMap<Sym, StructLayout>,
+}
+
+pub struct RootApplications<'a> {
+    source: PhantomData<&'a IndexTerm>,
+    expressions: BTreeMap<*const IndexTerm, SmtExpr>,
+}
+
+impl<'a> RootApplications<'a> {
+    pub fn len(&self) -> usize {
+        self.expressions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.expressions.is_empty()
+    }
+
+    pub fn take(&mut self, application: &'a IndexTerm) -> Option<SmtExpr> {
+        self.expressions.remove(&std::ptr::from_ref(application))
+    }
+}
+
+struct ObserveApplications {
+    env: *const (),
+    limit: usize,
+    accepts_type: fn(&BaseType) -> bool,
+    default_reads: usize,
+    expressions: BTreeMap<*const IndexTerm, SmtExpr>,
 }
 
 impl<'p> Translator<'p> {
@@ -149,15 +327,22 @@ impl<'p> Translator<'p> {
         Self::new(Program::new(structs))
     }
 
+    pub fn with_finite_integer_lowering(mut self, enabled: bool) -> Self {
+        self.lower_finite_integers = enabled;
+        self
+    }
+
     pub fn with_pointers(program: Program<'p>, pointers: PointerEncoding) -> Self {
         Translator {
             sorts: Sorts::with_pointers(program, pointers),
+            lower_finite_integers: false,
             declared: BTreeMap::new(),
             input_defaults: BTreeMap::new(),
             default_parameters: BTreeMap::new(),
             function_defaults: BTreeMap::new(),
             binders: 0,
             depth: 0,
+            observation: None,
             layouts: BTreeMap::new(),
         }
     }
@@ -205,14 +390,53 @@ impl<'p> Translator<'p> {
         }
     }
 
+    pub fn term_with_root_applications<'a>(
+        &mut self,
+        env: &Env<'_>,
+        term: &'a IndexTerm,
+        limit: usize,
+        accepts_type: fn(&BaseType) -> bool,
+    ) -> Result<(SmtExpr, RootApplications<'a>), SmtError> {
+        self.observation = Some(ObserveApplications {
+            env: std::ptr::from_ref(env).cast(),
+            limit,
+            accepts_type,
+            default_reads: 0,
+            expressions: BTreeMap::new(),
+        });
+        let translated = self.term(env, term);
+        let observed = self.observation.take().expect("observation in progress");
+        Ok((
+            translated?,
+            RootApplications {
+                source: PhantomData,
+                expressions: observed.expressions,
+            },
+        ))
+    }
+
     pub fn boolean(&mut self, env: &Env<'_>, it: &IndexTerm) -> Result<Bool, SmtError> {
         self.term(env, it)?.expect_bool()
     }
 
     pub fn term(&mut self, env: &Env<'_>, it: &IndexTerm) -> Result<SmtExpr, SmtError> {
         self.enter()?;
+        let default_reads = self.observation.as_ref().map_or(0, |obs| obs.default_reads);
         let out = self.term_at_depth(env, it);
         self.depth -= 1;
+        if let Some(observed) = &mut self.observation
+            && matches!(it.term, Term::Apply(..))
+            && observed.default_reads == default_reads
+            && observed.expressions.len() < observed.limit
+            && observed.env == std::ptr::from_ref(env).cast()
+            && let Ok(expr) = &out
+            && (observed.accepts_type)(&it.bt)
+        {
+            observed
+                .expressions
+                .entry(std::ptr::from_ref(it))
+                .or_insert_with(|| expr.clone());
+        }
         out
     }
 
@@ -310,8 +534,11 @@ impl<'p> Translator<'p> {
     }
 
     pub fn input_default(&mut self, bt: &BaseType) -> Result<SmtExpr, SmtError> {
-        crate::gen_dsl::DefaultChoice::width_for(bt)
+        crate::gen_dsl::DefaultChoice::validate_type(bt)
             .map_err(|_| SmtError::UnsupportedBaseType(bt.clone()))?;
+        if let Some(observed) = &mut self.observation {
+            observed.default_reads += 1;
+        }
         if let Some(value) = self
             .default_parameters
             .get(bt)
@@ -455,7 +682,11 @@ impl<'p> Translator<'p> {
         match (op, &bt) {
             (UnOp::Not, BaseType::Bool) => same(v.expect_bool()?.not().into()),
             (UnOp::Negate, BaseType::Bits(_, _)) => same(v.expect_bv()?.bvneg().into()),
-            (UnOp::Negate, BaseType::Integer) => same(v.expect_int()?.unary_minus().into()),
+            (UnOp::Negate, BaseType::Integer) => {
+                let x = v.into_integer()?;
+                let ast = x.ast.unary_minus();
+                Ok(IntegerResidue::Negate(x).with_integer_ast(ast))
+            }
             (UnOp::Negate, BaseType::Real) => same(v.expect_real()?.unary_minus().into()),
             (UnOp::BwCompl, BaseType::Bits(_, _)) => same(v.expect_bv()?.bvnot().into()),
             (UnOp::BwClz | UnOp::BwCtz | UnOp::BwFfs | UnOp::BwFls, BaseType::Bits(_, width)) => {
@@ -553,12 +784,14 @@ impl<'p> Translator<'p> {
                     })
                 }
                 BaseType::Integer => {
-                    let (x, y) = (l.expect_int()?, r.expect_int()?);
-                    same(match op {
-                        BinOp::Add => Int::add(&[&x, &y]).into(),
-                        BinOp::Sub => Int::sub(&[&x, &y]).into(),
-                        _ => Int::mul(&[&x, &y]).into(),
-                    })
+                    let (x, y) = (l.into_integer()?, r.into_integer()?);
+                    let operands = [&x.ast, &y.ast];
+                    let ast = match op {
+                        BinOp::Add => Int::add(&operands),
+                        BinOp::Sub => Int::sub(&operands),
+                        _ => Int::mul(&operands),
+                    };
+                    Ok(IntegerResidue::Arithmetic(op, x, y).with_integer_ast(ast))
                 }
                 BaseType::Real => {
                     let (x, y) = (l.expect_real()?, r.expect_real()?);
@@ -578,7 +811,7 @@ impl<'p> Translator<'p> {
                 BaseType::Bits(Sign::Unsigned, _) => {
                     same(l.expect_bv()?.bvudiv(&r.expect_bv()?).into())
                 }
-                BaseType::Integer => same(l.expect_int()?.div(&r.expect_int()?).into()),
+                BaseType::Integer => integer_division(op, l, r, b, self.lower_finite_integers),
                 BaseType::Real => same(l.expect_real()?.div(&r.expect_real()?).into()),
                 _ => Err(bad()),
             },
@@ -589,7 +822,7 @@ impl<'p> Translator<'p> {
                 BaseType::Bits(Sign::Unsigned, _) => {
                     same(l.expect_bv()?.bvurem(&r.expect_bv()?).into())
                 }
-                BaseType::Integer => same(l.expect_int()?.rem(&r.expect_int()?).into()),
+                BaseType::Integer => integer_division(op, l, r, b, self.lower_finite_integers),
                 _ => Err(bad()),
             },
             BinOp::Mod => match &bt {
@@ -599,7 +832,7 @@ impl<'p> Translator<'p> {
                 BaseType::Bits(Sign::Unsigned, _) => {
                     same(l.expect_bv()?.bvurem(&r.expect_bv()?).into())
                 }
-                BaseType::Integer => same(l.expect_int()?.modulo(&r.expect_int()?).into()),
+                BaseType::Integer => integer_division(op, l, r, b, self.lower_finite_integers),
                 _ => Err(bad()),
             },
 
@@ -630,24 +863,22 @@ impl<'p> Translator<'p> {
                 _ => Err(bad()),
             },
 
-            BinOp::Lt | BinOp::Le => prop(compare(op, &l, &r)?.into()),
+            BinOp::Lt | BinOp::Le => prop(compare(op, &l, &r, self.lower_finite_integers)?.into()),
             BinOp::Min | BinOp::Max => {
                 let cond = if op == BinOp::Min {
-                    compare(BinOp::Le, &l, &r)?
+                    compare(BinOp::Le, &l, &r, self.lower_finite_integers)?
                 } else {
-                    compare(BinOp::Le, &r, &l)?
+                    compare(BinOp::Le, &r, &l, self.lower_finite_integers)?
                 };
                 same(cond.ite(l.ast(), r.ast()))
             }
             BinOp::Eq => {
-                let eq = l
-                    .ast()
-                    .safe_eq(r.ast())
-                    .map_err(|_| SmtError::TypeMismatch {
-                        expected: l.bt.clone(),
-                        actual: r.bt.clone(),
-                    })?;
-                prop(eq.into())
+                if self.lower_finite_integers
+                    && let Some((x, y, _)) = comparable_widened_bits(&l, &r)
+                {
+                    return prop(x.eq(y).into());
+                }
+                prop(l.equality(&r)?.into())
             }
             BinOp::LtPointer | BinOp::LePointer => match &bt {
                 BaseType::Loc(_) => {
@@ -1042,10 +1273,7 @@ impl<'p> Translator<'p> {
         value: &SmtExpr,
         bindings: &mut Vec<(Sym, SmtExpr)>,
     ) -> Result<Option<Bool>, SmtError> {
-        self.enter()?;
-        let out = self.pattern_condition_at_depth(pattern, value, bindings);
-        self.depth -= 1;
-        out
+        self.charged(|t| t.pattern_condition_at_depth(pattern, value, bindings))
     }
 
     fn pattern_condition_at_depth(
@@ -1459,15 +1687,8 @@ impl<'p> Translator<'p> {
         let size = self.size_of(ct)?;
         let p = self.term(env, base)?;
         let i = self.term(env, index)?;
-        let i = match &i.bt {
-            BaseType::Bits(sign, width) => bv_cast(*sign, *width, 64, &i.expect_bv()?),
-            other => {
-                return Err(SmtError::TypeMismatch {
-                    expected: uintptr_bt(),
-                    actual: other.clone(),
-                });
-            }
-        };
+        check_type(&uintptr_bt(), i.bt())?;
+        let i = i.expect_bv()?;
         let offset = BV::from_u64(size, 64).bvmul(&i);
         self.shift(&p, &offset)
     }
@@ -1589,6 +1810,16 @@ impl<'p> Translator<'p> {
         self.apply_cast(target, v)
     }
 
+    fn charged<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, SmtError>,
+    ) -> Result<T, SmtError> {
+        self.enter()?;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
     fn apply_cast(&mut self, target: &BaseType, v: SmtExpr) -> Result<SmtExpr, SmtError> {
         self.sort(target)?;
         let from = v.bt.clone();
@@ -1597,19 +1828,21 @@ impl<'p> Translator<'p> {
             to: target.clone(),
         };
         match (&from, target) {
-            (a, b) if Sorts::same_type(a, b) => Ok(SmtExpr::new(v.into_ast(), target.clone())),
+            (a, b) if Sorts::same_type(a, b) => Ok(SmtExpr {
+                bt: target.clone(),
+                ..v
+            }),
             (BaseType::Bits(sign, w1), BaseType::Bits(_, w2)) => Ok(SmtExpr::new(
                 bv_cast(*sign, *w1, *w2, &v.expect_bv()?).into(),
                 target.clone(),
             )),
-            (BaseType::Bits(sign, _), BaseType::Integer) => Ok(SmtExpr::new(
-                v.expect_bv()?.to_int(*sign == Sign::Signed).into(),
-                BaseType::Integer,
-            )),
-            (BaseType::Integer, BaseType::Bits(_, width)) => Ok(SmtExpr::new(
-                BV::from_int(&v.expect_int()?, u32::from(*width)).into(),
-                target.clone(),
-            )),
+            (BaseType::Bits(sign, width), BaseType::Integer) => {
+                Ok(SmtExpr::widen_bits(v.expect_bv()?, *sign, *width))
+            }
+            (BaseType::Integer, BaseType::Bits(_, width)) => {
+                let bits = v.into_integer()?.to_bits(*width, &mut HashMap::new());
+                Ok(SmtExpr::new(bits.into(), target.clone()))
+            }
             (BaseType::Bits(sign, w), BaseType::Loc(_)) => {
                 let bits = bv_cast(*sign, *w, 64, &v.expect_bv()?);
                 match self.pointers() {
@@ -1626,6 +1859,11 @@ impl<'p> Translator<'p> {
                     PointerEncoding::Address => Ok(SmtExpr::new(bits.into(), target.clone())),
                 }
             }
+            (BaseType::Loc(_), BaseType::Integer) => Ok(SmtExpr::widen_bits(
+                self.as_address(&v)?,
+                Sign::Unsigned,
+                64,
+            )),
             (BaseType::Loc(_), BaseType::Bits(_, w)) => {
                 let addr = self.as_address(&v)?;
                 Ok(SmtExpr::new(
@@ -1652,10 +1890,14 @@ impl<'p> Translator<'p> {
         ct: &Sctype,
         about: &IndexTerm,
     ) -> Result<IndexTerm, SmtError> {
-        self.enter()?;
-        let out = crate::gen_dsl::value_check(good, ct, about, self.sorts.program().structs());
-        self.depth -= 1;
-        Ok(out?)
+        self.charged(|t| {
+            Ok(crate::gen_dsl::value_check(
+                good,
+                ct,
+                about,
+                t.sorts.program().structs(),
+            )?)
+        })
     }
 
     fn take_binder(&mut self) -> u64 {
@@ -1696,18 +1938,188 @@ impl<'p> Translator<'p> {
     }
 }
 
-fn compare(op: BinOp, l: &SmtExpr, r: &SmtExpr) -> Result<Bool, SmtError> {
+fn literal_power_of_two_exponent(term: &IndexTerm) -> Option<u64> {
+    let Term::Const(Const::Z(n)) = &term.term else {
+        return None;
+    };
+    let magnitude = n.magnitude();
+    if n.sign() == num_bigint::Sign::Plus && magnitude.count_ones() == 1 {
+        magnitude.trailing_zeros()
+    } else {
+        None
+    }
+}
+
+fn integer_division(
+    op: BinOp,
+    l: SmtExpr,
+    r: SmtExpr,
+    rhs: &IndexTerm,
+    lower_finite_integers: bool,
+) -> Result<SmtExpr, SmtError> {
+    let (x, y) = (l.into_integer()?, r.into_integer()?);
+    let ast = match op {
+        BinOp::Div => x.ast.div(&y.ast),
+        BinOp::Rem => x.ast.rem(&y.ast),
+        _ => x.ast.modulo(&y.ast),
+    };
+
+    let dividend = x.origin.as_deref();
+    if lower_finite_integers
+        && op == BinOp::Mod
+        && let Some(exponent @ 1..=64) = literal_power_of_two_exponent(rhs)
+        && let Some(IntegerOrigin::Widened(bits)) = dividend
+    {
+        let width = exponent as u16;
+        let width = if bits.sign == Sign::Unsigned {
+            width.min(bits.width)
+        } else {
+            width
+        };
+        let value = bv_cast(bits.sign, bits.width, width, &bits.value);
+        return Ok(SmtExpr::widen_bits(value, Sign::Unsigned, width));
+    }
+    let integer_origin = if op == BinOp::Mod
+        && let Some(exponent) = literal_power_of_two_exponent(rhs)
+    {
+        if !matches!(dividend, Some(IntegerOrigin::Widened(bits))
+            if bits.sign == Sign::Unsigned && exponent >= u64::from(bits.width))
+        {
+            return Ok(IntegerResidue::Modulo(x, exponent).with_integer_ast(ast));
+        }
+        x.origin
+    } else if let Some(IntegerOrigin::Widened(dividend)) = dividend
+        && let Some(IntegerOrigin::Widened(divisor)) = y.origin.as_deref()
+        && dividend.sign == divisor.sign
+        && dividend.width == divisor.width
+        && (1..u16::MAX).contains(&dividend.width)
+    {
+        Some(Rc::new(IntegerOrigin::Division(WidenedDivision {
+            op,
+            dividend: dividend.clone(),
+            divisor: divisor.value.clone(),
+        })))
+    } else {
+        None
+    };
+    Ok(SmtExpr {
+        ast: ast.into(),
+        bt: BaseType::Integer,
+        integer_origin,
+    })
+}
+
+fn widened_division_to_bits(division: &WidenedDivision, target_width: u16) -> BV {
+    let &WidenedDivision {
+        op,
+        dividend:
+            WidenedBits {
+                sign,
+                width: source_width,
+                value: ref a,
+            },
+        divisor: ref b,
+    } = division;
+    let lowered = match sign {
+        Sign::Unsigned => {
+            let v = match op {
+                BinOp::Div => a.bvudiv(b),
+                _ => a.bvurem(b),
+            };
+            bv_cast(Sign::Unsigned, source_width, target_width, &v)
+        }
+        Sign::Signed => {
+            let work = source_width + 1;
+            let (x, y) = (a.sign_ext(1), b.sign_ext(1));
+            let zero = BV::from_u64(0, u32::from(work));
+            let m = x.bvsmod(&y);
+            let residue = m.bvslt(&zero).ite(&m.bvsub(&y), &m);
+            let v = match op {
+                BinOp::Mod => residue,
+                BinOp::Rem => y.bvslt(&zero).ite(&residue.bvneg(), &residue),
+                _ => x.bvsub(&residue).bvsdiv(&y),
+            };
+            bv_cast(Sign::Signed, work, target_width, &v)
+        }
+    };
+    let dividend = a.to_int(sign == Sign::Signed);
+    let zero = Int::from_i64(0);
+    let at_zero = match op {
+        BinOp::Div => dividend.div(&zero),
+        BinOp::Rem => dividend.rem(&zero),
+        _ => dividend.modulo(&zero),
+    };
+    b.eq(BV::from_u64(0, u32::from(source_width)))
+        .ite(&BV::from_int(&at_zero, u32::from(target_width)), &lowered)
+}
+
+fn comparable_widened_bits(l: &SmtExpr, r: &SmtExpr) -> Option<(BV, BV, Sign)> {
+    fn widened(expr: &SmtExpr) -> Option<WidenedBits> {
+        match expr.integer_origin.as_deref()? {
+            IntegerOrigin::Widened(bits) => Some(bits.clone()),
+            _ => None,
+        }
+    }
+    fn literal(expr: &SmtExpr) -> Option<WidenedBits> {
+        let value = expr.expect_int().ok()?;
+        if let Some(n) = value.as_u64() {
+            let width = (u64::BITS - n.leading_zeros()).max(1) as u16;
+            return Some(WidenedBits {
+                sign: Sign::Unsigned,
+                width,
+                value: BV::from_u64(n, width.into()),
+            });
+        }
+        let n = value.as_i64()?;
+        let width = (i64::BITS - (!n as u64).leading_zeros() + 1) as u16;
+        Some(WidenedBits {
+            sign: Sign::Signed,
+            width,
+            value: BV::from_i64(n, width.into()),
+        })
+    }
+    let (a, b) = match (widened(l), widened(r)) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (a, literal(r)?),
+        (None, Some(b)) => (literal(l)?, b),
+        _ => return None,
+    };
+    let sign = if a.sign == b.sign {
+        a.sign
+    } else {
+        Sign::Signed
+    };
+    let min_width = |v: &WidenedBits| v.width.checked_add(u16::from(v.sign != sign));
+    let width = min_width(&a)?.max(min_width(&b)?);
+    Some((
+        bv_cast(a.sign, a.width, width, &a.value),
+        bv_cast(b.sign, b.width, width, &b.value),
+        sign,
+    ))
+}
+
+fn bv_compare(sign: Sign, strict: bool, x: &BV, y: &BV) -> Bool {
+    match (sign, strict) {
+        (Sign::Signed, true) => x.bvslt(y),
+        (Sign::Signed, false) => x.bvsle(y),
+        (Sign::Unsigned, true) => x.bvult(y),
+        (Sign::Unsigned, false) => x.bvule(y),
+    }
+}
+
+fn compare(
+    op: BinOp,
+    l: &SmtExpr,
+    r: &SmtExpr,
+    lower_finite_integers: bool,
+) -> Result<Bool, SmtError> {
     let strict = op == BinOp::Lt;
     match &l.bt {
-        BaseType::Bits(Sign::Signed, _) => {
-            let (x, y) = (l.expect_bv()?, r.expect_bv()?);
-            Ok(if strict { x.bvslt(&y) } else { x.bvsle(&y) })
-        }
-        BaseType::Bits(Sign::Unsigned, _) => {
-            let (x, y) = (l.expect_bv()?, r.expect_bv()?);
-            Ok(if strict { x.bvult(&y) } else { x.bvule(&y) })
-        }
+        &BaseType::Bits(sign, _) => Ok(bv_compare(sign, strict, &l.expect_bv()?, &r.expect_bv()?)),
         BaseType::Integer => {
+            if lower_finite_integers && let Some((x, y, sign)) = comparable_widened_bits(l, r) {
+                return Ok(bv_compare(sign, strict, &x, &y));
+            }
             let (x, y) = (l.expect_int()?, r.expect_int()?);
             Ok(if strict { x.lt(&y) } else { x.le(&y) })
         }

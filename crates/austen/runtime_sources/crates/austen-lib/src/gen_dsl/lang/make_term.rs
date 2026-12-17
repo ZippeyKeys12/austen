@@ -37,6 +37,13 @@ impl IndexTerm {
         }
     }
 
+    pub fn input_default(bt: BaseType) -> Self {
+        IndexTerm {
+            term: Term::Const(Const::InputDefault(bt.clone())),
+            bt,
+        }
+    }
+
     pub fn boolean(b: bool) -> Self {
         IndexTerm {
             term: Term::Const(Const::Bool(b)),
@@ -91,6 +98,17 @@ impl IndexTerm {
         }
     }
 
+    pub fn map_get(map: IndexTerm, key: IndexTerm) -> Self {
+        let BaseType::Map(_, value) = &map.bt else {
+            panic!("map_get reads a map, not {:?}", map.bt)
+        };
+        let bt = (**value).clone();
+        IndexTerm {
+            term: Term::MapGet(Box::new(map), Box::new(key)),
+            bt,
+        }
+    }
+
     pub fn member_shift(base: IndexTerm, tag: Sym, member: Id) -> Self {
         IndexTerm {
             term: Term::MemberShift(Box::new(base), tag, member),
@@ -103,10 +121,14 @@ impl IndexTerm {
             term: Term::ArrayShift {
                 base: Box::new(base),
                 ct,
-                index: Box::new(IndexTerm::cast(uintptr_bt(), index)),
+                index: Box::new(index),
             },
             bt: BaseType::Loc(None),
         }
+    }
+
+    pub fn array_shift_cast(base: IndexTerm, ct: Sctype, index: IndexTerm) -> Self {
+        IndexTerm::array_shift(base, ct, IndexTerm::cast(uintptr_bt(), index))
     }
 
     pub fn cast(bt: BaseType, it: IndexTerm) -> Self {

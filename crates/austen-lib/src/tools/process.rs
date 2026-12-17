@@ -197,3 +197,172 @@ impl CampaignChild {
         self.quiesce_after_exit()
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl OutputStream {
+    pub const fn name(self) -> &'static str {
+        match self {
+            OutputStream::Stdout => "stdout",
+            OutputStream::Stderr => "stderr",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BoundedOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum BoundedOutputError {
+    Spawn(std::io::Error),
+    Read(std::io::Error),
+    Wait(std::io::Error),
+    TooLarge(OutputStream),
+    TimedOut,
+}
+
+#[cfg(unix)]
+pub fn bounded_output(
+    command: &mut Command,
+    deadline: Instant,
+    stream_bytes: usize,
+) -> Result<BoundedOutput, BoundedOutputError> {
+    use std::process::Stdio;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_campaign_process_group(command);
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(source)
+                if source.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(POLL_SLEEP);
+            }
+            Err(source) => return Err(BoundedOutputError::Spawn(source)),
+        }
+    };
+    let group = CampaignProcessGroup::of(&child).ok();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let outcome = capture_bounded(&child, &mut stdout, &mut stderr, deadline, stream_bytes);
+    let leader_was_reaped = matches!(
+        &outcome,
+        Err(BoundedOutputError::Wait(source)) if source.raw_os_error() == Some(libc::ECHILD)
+    );
+    if !leader_was_reaped {
+        if let Some(group) = group {
+            let _ = group.signal(libc::SIGKILL);
+        }
+        stop_unverified(&mut child);
+    }
+    outcome
+}
+
+#[cfg(not(unix))]
+pub fn bounded_output(
+    _command: &mut Command,
+    _deadline: Instant,
+    _stream_bytes: usize,
+) -> Result<BoundedOutput, BoundedOutputError> {
+    Err(BoundedOutputError::Spawn(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "bounded tool queries are unavailable on this platform",
+    )))
+}
+
+#[cfg(unix)]
+fn capture_bounded(
+    child: &Child,
+    stdout: &mut std::process::ChildStdout,
+    stderr: &mut std::process::ChildStderr,
+    deadline: Instant,
+    stream_bytes: usize,
+) -> Result<BoundedOutput, BoundedOutputError> {
+    use std::os::fd::AsRawFd as _;
+
+    for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(BoundedOutputError::Read(std::io::Error::last_os_error()));
+        }
+    }
+    let mut captured = [Vec::new(), Vec::new()];
+    let mut ended = [false, false];
+    loop {
+        let readers: [(&mut dyn std::io::Read, OutputStream); 2] = [
+            (&mut *stdout, OutputStream::Stdout),
+            (&mut *stderr, OutputStream::Stderr),
+        ];
+        for (index, (reader, stream)) in readers.into_iter().enumerate() {
+            while !ended[index] {
+                let mut buffer = [0; 1024];
+                match reader.read(&mut buffer) {
+                    Ok(0) => ended[index] = true,
+                    Ok(count) => {
+                        captured[index].extend_from_slice(&buffer[..count]);
+                        if captured[index].len() > stream_bytes {
+                            return Err(BoundedOutputError::TooLarge(stream));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(BoundedOutputError::Read(error)),
+                }
+            }
+        }
+        if ended == [true, true]
+            && let Some(status) = peek_exit(child).map_err(BoundedOutputError::Wait)?
+        {
+            let [stdout, stderr] = captured;
+            return Ok(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(BoundedOutputError::TimedOut);
+        }
+        std::thread::sleep(POLL_SLEEP);
+    }
+}
+
+#[cfg(unix)]
+fn peek_exit(child: &Child) -> std::io::Result<Option<ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt as _;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let status = unsafe { info.si_status() };
+    let raw = match info.si_code {
+        libc::CLD_EXITED => status << 8,
+        libc::CLD_KILLED => status,
+        libc::CLD_DUMPED => status | 0x80,
+        _ => return Err(std::io::Error::other("unexpected probe child status")),
+    };
+    Ok(Some(ExitStatus::from_raw(raw)))
+}

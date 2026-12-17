@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -154,42 +155,48 @@ pub(super) fn run(
     let mut measured_entries: Vec<&Entry> = Vec::new();
     let mut trajectory = TrajectoryBuckets::new(interval_ms);
     let mut page_less_verdicts: BTreeMap<Verdict, usize> = BTreeMap::new();
-    for entry in &entries {
-        let Ok(bytes) = std::fs::read(&entry.path) else {
-            summary.entries += 1;
-            measured_entries.push(entry);
-            continue;
-        };
-        if !seen.insert(&entry.path, &bytes) {
-            continue;
+    let readable = entries.iter().filter_map(|entry| {
+        let bytes = std::fs::read(&entry.path).ok();
+        if let Some(bytes) = &bytes
+            && !seen.insert(&entry.path, bytes)
+        {
+            return None;
         }
-        summary.entries += 1;
         measured_entries.push(entry);
-        match replay.measure(&bytes) {
-            Ok(Measured { verdict, cover, .. }) => {
-                summary.replayed += 1;
-                *summary.verdicts.entry(verdict).or_default() += 1;
-                if cover.is_none() {
-                    *page_less_verdicts.entry(verdict).or_default() += 1;
+        Some(Ok::<_, Infallible>((entry, bytes?)))
+    });
+    let Ok(()) = replay.measure_each(
+        readable,
+        |(_, bytes)| bytes,
+        |(entry, _), measured| {
+            match measured {
+                Ok(Measured { verdict, cover, .. }) => {
+                    summary.replayed += 1;
+                    *summary.verdicts.entry(verdict).or_default() += 1;
+                    if cover.is_none() {
+                        *page_less_verdicts.entry(verdict).or_default() += 1;
+                    }
+                    trajectory.observe(entry.elapsed_ms, cover.as_ref().map(|page| &page.edges));
+                    if let Some(page) = cover {
+                        summary.covered.absorb(&page.edges);
+                        summary.page = Some(page);
+                    }
                 }
-                trajectory.observe(entry.elapsed_ms, cover.as_ref().map(|page| &page.edges));
-                if let Some(page) = cover {
-                    summary.covered.absorb(&page.edges);
-                    summary.page = Some(page);
+                Err(e) => {
+                    let path = entry.path.clone();
+                    let message = e.to_string();
+                    cfg.reporter.emit(|| {
+                        RunEvent::Warning(Warning::CoverageReplayFailed {
+                            entry: path,
+                            message,
+                        })
+                    });
                 }
             }
-            Err(e) => {
-                let path = entry.path.clone();
-                let message = e.to_string();
-                cfg.reporter.emit(|| {
-                    RunEvent::Warning(Warning::CoverageReplayFailed {
-                        entry: path,
-                        message,
-                    })
-                });
-            }
-        }
-    }
+            Ok(())
+        },
+    );
+    summary.entries = measured_entries.len();
     summary.trajectory = trajectory.finish();
     summary.timing = timing_of(measured_entries.iter().copied(), observation_complete);
 

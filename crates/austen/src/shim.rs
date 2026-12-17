@@ -330,16 +330,15 @@ fn c_wrapper_definitions(module: &SpecModule, link_names: &[String]) -> Result<S
         }
         out.push_str(&format!("#undef {}\n#undef {link_name}\n", function.name));
         out.push_str(&format!(
-            "{ret} {}({})\n{{\n    ",
-            link_name,
-            declarations.join(", ")
+            "{ret} {link_name}({})\n{{\n    __typeof__({name}) *volatile __austen_callee = {name};\n    ",
+            declarations.join(", "),
+            name = function.name,
         ));
         if !matches!(function.ret, CType::Void) {
             out.push_str("return ");
         }
         out.push_str(&format!(
-            "{}({});\n}}\n\n",
-            function.name,
+            "__austen_callee({});\n}}\n\n",
             arguments.join(", ")
         ));
     }

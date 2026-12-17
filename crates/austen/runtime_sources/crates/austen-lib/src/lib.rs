@@ -1,3 +1,6 @@
+#[macro_use]
+mod stable_tokens;
+
 #[cfg(feature = "driver")]
 pub mod external;
 pub mod gen_dsl;
@@ -8,6 +11,7 @@ pub mod instrumentation;
 pub mod object;
 pub mod observe;
 pub mod spec;
+pub mod take_authority;
 #[cfg(feature = "driver")]
 pub mod tools;
 #[cfg(feature = "wire")]

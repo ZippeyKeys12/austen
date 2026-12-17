@@ -6,7 +6,7 @@ use austen_lib::gen_dsl::passes::PassProfile;
 use austen_lib::input::{
     GenerateCx, GeneratePoll, Generator, GeneratorError, Rejections, StopReason,
 };
-use austen_lib::observe::{Reporter, RunEvent};
+use austen_lib::observe::{Reporter, RunEvent, StderrGuard};
 use austen_lib::tools::launch_seeds::{
     CandidateGate, clear_managed_dir, collect_seed_candidates, seed_input_paths, write_launch_seeds,
 };
@@ -38,11 +38,13 @@ pub struct PreparedRadamsa {
     tool: Radamsa,
     seed_directory: PathBuf,
     seed: u64,
+    reporter: Reporter,
 }
 
 struct LiveRadamsa {
     session: RadamsaSession,
     oversized: u64,
+    stderr: Option<StderrGuard>,
 }
 
 fn tool_failure(error: impl std::fmt::Display) -> GeneratorError {
@@ -118,6 +120,7 @@ impl RadamsaFactory {
             tool,
             seed_directory,
             seed: context.seed,
+            reporter: context.reporter.clone(),
         })
     }
 }
@@ -132,6 +135,7 @@ impl PreparedRadamsa {
     }
 
     pub fn open(self) -> Result<Box<dyn Generator>, GeneratorError> {
+        let stderr = self.reporter.inherit_stderr();
         let session = self
             .tool
             .start(&self.seed_directory, self.seed)
@@ -139,6 +143,7 @@ impl PreparedRadamsa {
         Ok(Box::new(LiveRadamsa {
             session,
             oversized: 0,
+            stderr: Some(stderr),
         }))
     }
 }
@@ -169,7 +174,11 @@ impl Generator for LiveRadamsa {
     }
 
     fn finish(&mut self, _reason: StopReason) -> Result<(), GeneratorError> {
-        self.session.finish().map_err(tool_failure)
+        let result = self.session.finish().map_err(tool_failure);
+        if result.is_ok() {
+            self.stderr.take();
+        }
+        result
     }
 }
 

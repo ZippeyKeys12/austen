@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::gen_dsl::{GenModule, GenTerm, GenTermKind, Sym};
+use crate::gen_dsl::{GenModule, GenTerm, Sym};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TimingStats {
@@ -88,9 +88,7 @@ impl SiteIndex {
         let mut sites = HashMap::new();
         for (_, def) in &module.defs {
             let name = Arc::new(def.name.clone());
-            let mut todo = vec![&def.body];
-            let mut ordinal = 0;
-            while let Some(term) = todo.pop() {
+            for (ordinal, term) in (0u64..).zip(def.body.pre_order()) {
                 sites.insert(
                     term as *const GenTerm as usize,
                     SiteId {
@@ -98,24 +96,6 @@ impl SiteIndex {
                         ordinal,
                     },
                 );
-                ordinal += 1;
-                match &term.term {
-                    GenTermKind::Arbitrary | GenTermKind::Call { .. } | GenTermKind::Return(_) => {}
-                    GenTermKind::Asgn { rest, .. }
-                    | GenTermKind::Assert { rest, .. }
-                    | GenTermKind::WriteChoice { rest, .. } => todo.push(rest),
-                    GenTermKind::LetStar { value, rest, .. } => {
-                        todo.push(rest);
-                        todo.push(value);
-                    }
-                    GenTermKind::Ite { then_, else_, .. } => {
-                        todo.push(else_);
-                        todo.push(then_);
-                    }
-                    GenTermKind::Map { body, .. } | GenTermKind::Scope { body, .. } => {
-                        todo.push(body)
-                    }
-                }
             }
         }
         Self(sites)

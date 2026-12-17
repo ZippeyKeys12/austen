@@ -599,9 +599,6 @@ fn fixes_rules(n: &IndexTerm) -> Option<IndexTerm> {
                 (BaseType::Bits(s1, w1), BaseType::Bits(s2, w2)) => {
                     range_fits_in((*s1, *w1), (*s2, *w2))
                 }
-                (BaseType::Loc(_), BaseType::Bits(s2, w2)) => {
-                    range_fits_in((Sign::Unsigned, 64), (*s2, *w2))
-                }
                 (BaseType::Bits(s1, w1), BaseType::Loc(_)) => {
                     range_fits_in((*s1, *w1), (Sign::Unsigned, 64))
                 }

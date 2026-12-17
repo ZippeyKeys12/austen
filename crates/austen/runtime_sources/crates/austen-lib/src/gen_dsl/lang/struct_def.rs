@@ -20,6 +20,10 @@ pub struct StructLayout {
 }
 
 impl StructDef {
+    pub fn find_in<'a>(structs: &'a [(Sym, StructDef)], tag: &Sym) -> Option<&'a StructDef> {
+        structs.iter().find(|(t, _)| t == tag).map(|(_, d)| d)
+    }
+
     pub fn layout_in(&self, structs: &[(Sym, StructDef)]) -> Option<StructLayout> {
         self.layout_at(structs, 0)
     }
@@ -34,7 +38,7 @@ impl StructDef {
         let mut align: u64 = 1;
         for (_, ct) in &self.members {
             let (member_size, member_align) = size_align_at(ct, structs, depth)?;
-            let offset = align_up(end, member_align)?;
+            let offset = end.checked_next_multiple_of(member_align)?;
             offsets.push(offset);
             sizes.push(member_size);
             end = offset.checked_add(member_size)?;
@@ -43,7 +47,7 @@ impl StructDef {
         Some(StructLayout {
             offsets,
             sizes,
-            size: align_up(end, align)?,
+            size: end.checked_next_multiple_of(align)?,
             align,
         })
     }
@@ -63,15 +67,17 @@ fn size_align_at(ct: &Sctype, structs: &[(Sym, StructDef)], depth: usize) -> Opt
     }
     match ct {
         Sctype::Struct(tag) => {
-            let def = find(structs, tag)?;
+            let def = StructDef::find_in(structs, tag)?;
             let mut end: u64 = 0;
             let mut align: u64 = 1;
             for (_, member) in &def.members {
                 let (member_size, member_align) = size_align_at(member, structs, depth + 1)?;
-                end = align_up(end, member_align)?.checked_add(member_size)?;
+                end = end
+                    .checked_next_multiple_of(member_align)?
+                    .checked_add(member_size)?;
                 align = align.max(member_align);
             }
-            Some((align_up(end, align)?, align))
+            Some((end.checked_next_multiple_of(align)?, align))
         }
         Sctype::Array(elem, n) => {
             let (elem_size, align) = size_align_at(elem, structs, depth)?;
@@ -91,12 +97,4 @@ pub(in crate::gen_dsl) fn align_at(
     depth: usize,
 ) -> Option<u64> {
     Some(size_align_at(ct, structs, depth)?.1)
-}
-
-fn find<'a>(structs: &'a [(Sym, StructDef)], tag: &Sym) -> Option<&'a StructDef> {
-    structs.iter().find(|(t, _)| t == tag).map(|(_, d)| d)
-}
-
-fn align_up(n: u64, align: u64) -> Option<u64> {
-    crate::gen_dsl::Congruence::aligned(align)?.first_at_or_after(n)
 }

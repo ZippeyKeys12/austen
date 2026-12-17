@@ -1,6 +1,6 @@
 use num_bigint::BigInt;
 
-use crate::gen_dsl::lang::base_type::{BaseType, bits_range};
+use crate::gen_dsl::lang::base_type::{BaseType, Sign, bits_range};
 use crate::gen_dsl::lang::index_term::{BinOp, IndexTerm, Term};
 use crate::gen_dsl::lang::sym::Sym;
 use crate::gen_dsl::passes::TransformError;
@@ -9,15 +9,8 @@ fn unsupported(bt: &BaseType) -> TransformError {
     TransformError::UnsupportedIndexType { bt: bt.clone() }
 }
 
-fn as_var(it: &IndexTerm) -> Option<&Sym> {
-    match &it.term {
-        Term::Sym(x) => Some(x),
-        _ => None,
-    }
-}
-
 fn is_var(it: &IndexTerm, var: &Sym) -> bool {
-    as_var(it).is_some_and(|x| x == var)
+    matches!(&it.term, Term::Sym(symbol) if symbol == var)
 }
 
 fn binop(op: BinOp, l: IndexTerm, r: IndexTerm, bt: &BaseType) -> IndexTerm {
@@ -33,13 +26,13 @@ fn offset_one(op: BinOp, t: &IndexTerm, bt: &BaseType) -> Option<IndexTerm> {
 }
 
 fn eq_bound(var: &Sym, l: &IndexTerm, r: &IndexTerm) -> Option<IndexTerm> {
-    if let Some(x) = as_var(l) {
-        return (x == var).then(|| r.clone());
+    if is_var(l, var) {
+        Some(r.clone())
+    } else if is_var(r, var) {
+        Some(l.clone())
+    } else {
+        None
     }
-    if let Some(x) = as_var(r) {
-        return (x == var).then(|| l.clone());
-    }
-    None
 }
 
 fn and_combine(
@@ -109,18 +102,29 @@ pub fn upper_bound_opt(var: &Sym, bt: &BaseType, perm: &IndexTerm) -> Option<Ind
     }
 }
 
+fn bound_or_extremum(
+    bt: &BaseType,
+    syntactic: Option<IndexTerm>,
+    extremum: impl FnOnce(Sign, u16) -> BigInt,
+) -> Result<IndexTerm, TransformError> {
+    let bound = match bt {
+        BaseType::Integer => syntactic,
+        BaseType::Bits(sign, width) => {
+            syntactic.or_else(|| IndexTerm::num_lit(extremum(*sign, *width), bt))
+        }
+        _ => None,
+    };
+    bound.ok_or_else(|| unsupported(bt))
+}
+
 pub fn lower_bound(
     var: &Sym,
     bt: &BaseType,
     perm: &IndexTerm,
 ) -> Result<IndexTerm, TransformError> {
-    let BaseType::Bits(sign, width) = bt else {
-        return Err(unsupported(bt));
-    };
-    match lower_bound_opt(var, bt, perm) {
-        Some(t) => Ok(t),
-        None => IndexTerm::num_lit(bits_range(*sign, *width).0, bt).ok_or_else(|| unsupported(bt)),
-    }
+    bound_or_extremum(bt, lower_bound_opt(var, bt, perm), |sign, width| {
+        bits_range(sign, width).0
+    })
 }
 
 pub fn upper_bound(
@@ -128,13 +132,9 @@ pub fn upper_bound(
     bt: &BaseType,
     perm: &IndexTerm,
 ) -> Result<IndexTerm, TransformError> {
-    let BaseType::Bits(sign, width) = bt else {
-        return Err(unsupported(bt));
-    };
-    match upper_bound_opt(var, bt, perm) {
-        Some(t) => Ok(t),
-        None => IndexTerm::num_lit(bits_range(*sign, *width).1, bt).ok_or_else(|| unsupported(bt)),
-    }
+    bound_or_extremum(bt, upper_bound_opt(var, bt, perm), |sign, width| {
+        bits_range(sign, width).1
+    })
 }
 
 pub fn bounds(

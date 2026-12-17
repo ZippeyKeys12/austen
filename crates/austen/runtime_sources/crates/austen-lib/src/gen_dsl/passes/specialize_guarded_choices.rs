@@ -5,7 +5,7 @@ use crate::gen_dsl::lang::logical_constraint::LogicalConstraint;
 use crate::gen_dsl::lang::sym::{Sym, SymSet};
 
 use super::flip_ifs::selector_binder;
-use super::lift::term_bytes;
+use super::lift::charge_copies;
 use super::reorder::{Stmt, rebuild, stmt_binds, stmts_of};
 
 pub const MAX_GUARDED_GROWTH: usize = 1 << 20;
@@ -85,18 +85,16 @@ fn decide(entry: &SymSet, stmts: Vec<Stmt>, tail: GenTerm, budget: &mut usize) -
     };
     let continuation = rebuild(after, tail);
     let extra = usize::from(p.is_some()) + usize::from(q.is_some());
-    let cost = extra.saturating_mul(term_bytes(&continuation));
-    if cost > *budget {
+    if charge_copies(budget, extra, &continuation).is_none() {
         tracing::debug!(
             selector = ?var,
-            cost,
+            copies = extra,
             budget = *budget,
             "specialize_guarded_choices: the continuation's copies exceed the growth budget; \
              the selector keeps its draw"
         );
         return rebuild(before, GenTerm::let_star((var, value), continuation));
     }
-    *budget -= cost;
     rebuild(before, split(p, q, &var, value, continuation))
 }
 
@@ -228,6 +226,7 @@ fn total(it: &IndexTerm) -> bool {
                         | (BaseType::Bits(..), BaseType::Integer)
                         | (BaseType::Integer, BaseType::Bits(..))
                         | (BaseType::Loc(_), BaseType::Bits(..))
+                        | (BaseType::Loc(_), BaseType::Integer)
                         | (BaseType::Bits(..), BaseType::Loc(_))
                 )
         }

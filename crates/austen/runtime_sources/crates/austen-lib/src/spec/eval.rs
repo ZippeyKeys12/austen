@@ -10,6 +10,9 @@ use crate::spec::{
 
 use num_bigint::BigInt;
 
+mod quantified;
+pub use quantified::{QuantifiedCandidates, quantified_candidates_with_defaults};
+
 pub const MAX_DEPTH: usize = 128;
 
 const MAX_LOGICAL_CALLS: usize = 4096;
@@ -361,7 +364,7 @@ fn eval_at(it: &IndexTerm, env: &Bindings, context: Context<'_>, depth: usize) -
             fields: eval_members(members, env, context, d)?,
         }),
         Term::StructMember(value, member) => match eval_at(value, env, context, d)? {
-            Value::Struct { fields, .. } => field(&fields, member).cloned(),
+            Value::Struct { fields, .. } => field(&fields, member.as_str()).cloned(),
             _ => None,
         },
         Term::StructUpdate {
@@ -370,14 +373,15 @@ fn eval_at(it: &IndexTerm, env: &Bindings, context: Context<'_>, depth: usize) -
             value,
         } => match eval_at(target, env, context, d)? {
             Value::Struct { tag, mut fields } => {
-                field_mut(&mut fields, member)?.clone_from(&eval_at(value, env, context, d)?);
+                field_mut(&mut fields, member.as_str())?
+                    .clone_from(&eval_at(value, env, context, d)?);
                 Some(Value::Struct { tag, fields })
             }
             _ => None,
         },
         Term::Record(members) => Some(Value::Record(eval_members(members, env, context, d)?)),
         Term::RecordMember(value, member) => match eval_at(value, env, context, d)? {
-            Value::Record(fields) => field(&fields, member).cloned(),
+            Value::Record(fields) => field(&fields, member.as_str()).cloned(),
             _ => None,
         },
         Term::RecordUpdate {
@@ -386,7 +390,8 @@ fn eval_at(it: &IndexTerm, env: &Bindings, context: Context<'_>, depth: usize) -
             value,
         } => match eval_at(target, env, context, d)? {
             Value::Record(mut fields) => {
-                field_mut(&mut fields, member)?.clone_from(&eval_at(value, env, context, d)?);
+                field_mut(&mut fields, member.as_str())?
+                    .clone_from(&eval_at(value, env, context, d)?);
                 Some(Value::Record(fields))
             }
             _ => None,
@@ -414,7 +419,7 @@ fn eval_at(it: &IndexTerm, env: &Bindings, context: Context<'_>, depth: usize) -
         }
         Term::ArrayShift { base, ct, index } => {
             let (addr, origin) = scalar(eval_at(base, env, context, d)?)?.as_pointer()?;
-            let index = unsigned64(scalar(eval_at(index, env, context, d)?)?)?;
+            let index = scalar(eval_at(index, env, context, d)?)?.as_uintptr()?;
             let size = size_of(module, ct)?;
             Some(pointer_value(
                 addr.wrapping_add(size.wrapping_mul(index)),
@@ -508,14 +513,17 @@ fn eval_members(
         .collect()
 }
 
-fn field<'a>(fields: &'a [(Id, Value)], id: &Id) -> Option<&'a Value> {
-    fields.iter().find(|(name, _)| name == id).map(|(_, v)| v)
+fn field<'a>(fields: &'a [(Id, Value)], name: &str) -> Option<&'a Value> {
+    fields
+        .iter()
+        .find(|(id, _)| id.as_str() == name)
+        .map(|(_, v)| v)
 }
 
-fn field_mut<'a>(fields: &'a mut [(Id, Value)], id: &Id) -> Option<&'a mut Value> {
+fn field_mut<'a>(fields: &'a mut [(Id, Value)], name: &str) -> Option<&'a mut Value> {
     fields
         .iter_mut()
-        .find(|(name, _)| name == id)
+        .find(|(id, _)| id.as_str() == name)
         .map(|(_, v)| v)
 }
 
@@ -565,7 +573,8 @@ pub fn pattern_bindings<'p, 'v>(
                 name: actual,
                 fields,
             } if actual == name => patterns.iter().all(|(id, pattern)| {
-                field(fields, id).is_some_and(|value| pattern_bindings(pattern, value, bindings))
+                field(fields, id.as_str())
+                    .is_some_and(|value| pattern_bindings(pattern, value, bindings))
             }),
             _ => false,
         },
@@ -896,11 +905,15 @@ fn queue_named_fields<'a>(
     right: &'a [(Id, Value)],
     pending: &mut Vec<(&'a Value, &'a Value)>,
 ) -> Option<()> {
-    if left.len() != right.len() || left.iter().any(|(id, _)| field(right, id).is_none()) {
+    if left.len() != right.len()
+        || left
+            .iter()
+            .any(|(id, _)| field(right, id.as_str()).is_none())
+    {
         return None;
     }
     for (id, left_value) in left.iter().rev() {
-        pending.push((left_value, field(right, id)?));
+        pending.push((left_value, field(right, id.as_str())?));
     }
     Some(())
 }
@@ -936,6 +949,8 @@ pub fn bits(sign: Sign, width: u16, value: impl Into<BigInt>) -> Option<Scalar> 
 }
 
 fn normalise(sign: Sign, width: u16, value: BigInt) -> Option<BigInt> {
+    use num_integer::Integer;
+
     if width == 0 {
         return None;
     }
@@ -949,7 +964,7 @@ fn normalise(sign: Sign, width: u16, value: BigInt) -> Option<BigInt> {
         return Some(value);
     }
     let modulus = BigInt::from(1u8) << usize::from(width);
-    let mut residue = ((value % &modulus) + &modulus) % &modulus;
+    let mut residue = value.mod_floor(&modulus);
     if sign == Sign::Signed && residue >= (&modulus >> 1usize) {
         residue -= modulus;
     }
@@ -1025,34 +1040,15 @@ fn binary(op: BinOp, left: Scalar, right: Scalar) -> Option<Scalar> {
 }
 
 fn int_binary(op: BinOp, a: BigInt, b: BigInt) -> Option<BigInt> {
+    use num_traits::Euclid;
+
     Some(match op {
         BinOp::Add => a + b,
         BinOp::Sub => a - b,
         BinOp::Mul => a * b,
-        BinOp::Div if b.sign() != num_bigint::Sign::NoSign => {
-            let quotient = &a / &b;
-            let remainder = &a - &quotient * &b;
-            if remainder.sign() == num_bigint::Sign::Minus {
-                if b.sign() == num_bigint::Sign::Minus {
-                    quotient + 1
-                } else {
-                    quotient - 1
-                }
-            } else {
-                quotient
-            }
-        }
+        BinOp::Div if b.sign() != num_bigint::Sign::NoSign => a.div_euclid(&b),
         BinOp::Rem | BinOp::Mod if b.sign() != num_bigint::Sign::NoSign => {
-            let remainder = a % &b;
-            let modulus = if remainder.sign() == num_bigint::Sign::Minus {
-                if b.sign() == num_bigint::Sign::Minus {
-                    remainder - &b
-                } else {
-                    remainder + &b
-                }
-            } else {
-                remainder
-            };
+            let modulus = a.rem_euclid(&b);
             if op == BinOp::Rem && b.sign() == num_bigint::Sign::Minus {
                 -modulus
             } else {
@@ -1072,20 +1068,15 @@ fn int_binary(op: BinOp, a: BigInt, b: BigInt) -> Option<BigInt> {
 }
 
 fn bits_binary(op: BinOp, sign: Sign, width: u16, a: BigInt, b: BigInt) -> Option<Scalar> {
+    use num_integer::Integer;
+
     if width == 0 {
         return None;
     }
     let value = match op {
         BinOp::Div if b.sign() != num_bigint::Sign::NoSign => a / b,
         BinOp::Rem if b.sign() != num_bigint::Sign::NoSign => a % b,
-        BinOp::Mod if b.sign() != num_bigint::Sign::NoSign => {
-            let remainder = a % &b;
-            if remainder.sign() != num_bigint::Sign::NoSign && remainder.sign() != b.sign() {
-                remainder + b
-            } else {
-                remainder
-            }
-        }
+        BinOp::Mod if b.sign() != num_bigint::Sign::NoSign => a.mod_floor(&b),
         BinOp::Exp => {
             if b.sign() == num_bigint::Sign::Minus {
                 return None;
@@ -1116,6 +1107,7 @@ fn cast(
     match (value, target) {
         (value @ Scalar::Pointer { .. }, BaseType::Loc(_)) => Some(value),
         (Scalar::Int(n) | Scalar::Bits(_, _, n), BaseType::Integer) => Some(Scalar::Int(n)),
+        (Scalar::Pointer { addr, .. }, BaseType::Integer) => Some(Scalar::Int(addr.into())),
         (Scalar::Int(n) | Scalar::Bits(_, _, n), BaseType::Bits(sign, width)) => {
             bits(*sign, *width, n)
         }
@@ -1250,6 +1242,9 @@ fn check_value(
     let deeper = depth + 1;
     match ct {
         Sctype::Void | Sctype::Byte => Some(true),
+        Sctype::Integer(IntegerType::Bool) if matches!(value, Value::Scalar(Scalar::Bool(_))) => {
+            Some(true)
+        }
         Sctype::Integer(ty) => {
             let n = match value {
                 Value::Scalar(Scalar::Int(n) | Scalar::Bits(_, _, n)) => n,
@@ -1281,7 +1276,7 @@ fn check_value(
                 let member_ct = ctype(module, &member.ty)?;
                 member_ct.to_base_type()?;
                 if value_check_needs_value(good, &member_ct, module, deeper)? {
-                    let member_value = field(fields, &Id(member.name.clone()))?;
+                    let member_value = field(fields, &member.name)?;
                     if !check_value(good, &member_ct, member_value, module, deeper)? {
                         return Some(false);
                     }
@@ -1332,11 +1327,14 @@ pub fn check_constraint_with_defaults(
             permission,
             body,
         } => {
-            let bounds = check_quantified_permission(permission, &var.0).ok()?;
-            let range = finite_domain_with_defaults(&bounds, env, module, origins, defaults)?;
+            let domain = check_quantified_permission(permission, &var.0, &var.1).ok()?;
+            let candidates = quantified_candidates_with_defaults(
+                &domain, permission, var, env, module, origins, defaults,
+            )?;
+            let guard = (!domain.exact).then_some(permission);
             let env = Bindings::root(env);
             resolve_calls(module, origins, defaults, |context| {
-                forall_range(var, Some(permission), body, range.clone(), &env, context, 0)
+                forall_range(var, guard, body, candidates.indices(), &env, context, 0)
             })
         }
     }
@@ -1346,12 +1344,12 @@ fn forall_range(
     var: &(Sym, BaseType),
     guard: Option<&IndexTerm>,
     body: &IndexTerm,
-    range: std::ops::Range<i128>,
+    indices: impl Iterator<Item = i128>,
     env: &Bindings,
     context: Context<'_>,
     depth: usize,
 ) -> Option<bool> {
-    for i in range {
+    for i in indices {
         let value = match &var.1 {
             BaseType::Bits(sign, width) => Value::Scalar(bits(*sign, *width, i)?),
             _ => Value::Scalar(Scalar::Int(i.into())),
@@ -1371,34 +1369,29 @@ fn forall_range(
     Some(true)
 }
 
-pub fn finite_domain_with_defaults(
+fn finite_domain_with_defaults(
     bounds: &SymbolicMapBounds,
+    exact_key: Option<&BaseType>,
     env: &SymMap<Value>,
     module: &SpecModule,
     origins: &dyn Fn(u64) -> PointerOrigin,
     defaults: &DefaultChoices,
 ) -> Option<std::ops::Range<i128>> {
-    let mut start = integer(eval_with_defaults(
-        &bounds.lower,
-        env,
-        module,
-        origins,
-        defaults,
-    )?)?;
-    if !bounds.lower_inclusive {
-        start = start.checked_add(1)?;
-    }
-    let mut end = integer(eval_with_defaults(
-        &bounds.upper,
-        env,
-        module,
-        origins,
-        defaults,
-    )?)?;
-    if bounds.upper_inclusive {
-        end = end.checked_add(1)?;
-    }
-    Some(start..end.max(start))
+    let endpoint = |term: &IndexTerm| match (
+        &term.bt,
+        scalar(eval_with_defaults(term, env, module, origins, defaults)?)?,
+    ) {
+        (BaseType::Integer, Scalar::Int(n) | Scalar::Bits(_, _, n)) => Some(n),
+        (BaseType::Bits(sign, width), Scalar::Bits(s, w, n)) if (*sign, *width) == (s, w) => {
+            Some(n)
+        }
+        _ => None,
+    };
+    bounds.evaluated_span(
+        endpoint(&bounds.lower)?,
+        endpoint(&bounds.upper)?,
+        exact_key,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1417,31 +1410,37 @@ pub struct Layout {
 }
 
 pub fn size_of(module: &SpecModule, ct: &Sctype) -> Option<u64> {
-    size_align(module, ct, 0).map(|v| v.0)
+    layout_at(module, ct, 0).map(|layout| layout.size)
 }
 
 fn align_of(module: &SpecModule, ct: &Sctype) -> Option<u64> {
-    size_align(module, ct, 0).map(|v| v.1)
+    layout_at(module, ct, 0).map(|layout| layout.align)
 }
 
-fn size_align(module: &SpecModule, ct: &Sctype, depth: usize) -> Option<(u64, u64)> {
+fn layout_at(module: &SpecModule, ct: &Sctype, depth: usize) -> Option<Layout> {
     if depth >= 64 {
         return None;
     }
-    match ct {
-        Sctype::Void | Sctype::Function { .. } | Sctype::Array(_, None) => None,
+    let (size, align) = match ct {
+        Sctype::Void | Sctype::Function { .. } | Sctype::Array(_, None) => return None,
         Sctype::Byte | Sctype::Pointer(_) | Sctype::Integer(_) => {
-            ct.byte_size().map(|size| (size, size))
+            let size = ct.byte_size()?;
+            (size, size)
         }
         Sctype::Array(element, Some(length)) => {
-            let (size, align) = size_align(module, element, depth + 1)?;
-            Some((size.checked_mul(u64::try_from(*length).ok()?)?, align))
+            let element = layout_at(module, element, depth + 1)?;
+            (
+                element.size.checked_mul(u64::try_from(*length).ok()?)?,
+                element.align,
+            )
         }
-        Sctype::Struct(tag) => {
-            let layout = struct_layout_at(module, tag, depth + 1)?;
-            Some((layout.size, layout.align))
-        }
-    }
+        Sctype::Struct(tag) => return struct_layout_at(module, tag, depth + 1),
+    };
+    Some(Layout {
+        size,
+        align,
+        members: Vec::new(),
+    })
 }
 
 pub fn struct_layout(module: &SpecModule, tag: &Sym) -> Option<Layout> {
@@ -1460,10 +1459,10 @@ fn struct_layout_at(module: &SpecModule, tag: &Sym, depth: usize) -> Option<Layo
     let (mut end, mut aggregate_align) = (0u64, 1u64);
     for field in &def.fields {
         let ct = ctype(module, &field.ty)?;
-        let (size, align) = size_align(module, &ct, depth + 1)?;
-        let offset = align_up(end, align)?;
+        let Layout { size, align, .. } = layout_at(module, &ct, depth + 1)?;
+        let offset = end.checked_next_multiple_of(align)?;
         members.push(LayoutMember {
-            id: Id(field.name.clone()),
+            id: Id::new(&field.name),
             ct,
             offset,
             size,
@@ -1472,7 +1471,7 @@ fn struct_layout_at(module: &SpecModule, tag: &Sym, depth: usize) -> Option<Layo
         aggregate_align = aggregate_align.max(align);
     }
     Some(Layout {
-        size: align_up(end, aggregate_align)?,
+        size: end.checked_next_multiple_of(aggregate_align)?,
         align: aggregate_align,
         members,
     })
@@ -1488,11 +1487,10 @@ fn ctype(module: &SpecModule, ct: &CType) -> Option<Sctype> {
     })
 }
 
-fn align_up(value: u64, align: u64) -> Option<u64> {
-    match value % align {
-        0 => Some(value),
-        rem => value.checked_add(align - rem),
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    Unsupported,
+    InvalidBoolRepresentation,
 }
 
 pub fn decode(
@@ -1501,65 +1499,89 @@ pub fn decode(
     expected: &BaseType,
     module: &SpecModule,
     origins: &dyn Fn(u64) -> PointerOrigin,
-) -> Option<Value> {
-    if let (Sctype::Struct(tag), BaseType::Struct(expected_tag)) = (ct, expected) {
-        if tag != expected_tag {
-            return None;
-        }
-        let layout = struct_layout(module, tag)?;
-        if bytes.len() as u64 != layout.size {
-            return None;
-        }
-        let fields = layout
-            .members
-            .iter()
-            .map(|member| {
-                let start = usize::try_from(member.offset).ok()?;
-                let end = start.checked_add(usize::try_from(member.size).ok()?)?;
-                let bt = member.ct.to_base_type()?;
-                Some((
-                    member.id.clone(),
-                    decode(bytes.get(start..end)?, &member.ct, &bt, module, origins)?,
-                ))
-            })
-            .collect::<Option<_>>()?;
-        return Some(Value::Struct {
-            tag: tag.clone(),
-            fields,
-        });
-    }
-    if bytes.len() as u64 != size_of(module, ct)? {
-        return None;
-    }
+) -> Result<Value, DecodeError> {
+    use DecodeError::Unsupported;
     match (ct, expected) {
+        (Sctype::Struct(tag), _) => {
+            let layout = struct_layout(module, tag).ok_or(Unsupported)?;
+            decode_struct(bytes, tag, expected, &layout, module, origins)
+        }
         (Sctype::Array(element, Some(length)), BaseType::Map(key, value))
             if **key == BaseType::Bits(Sign::Unsigned, 64) =>
         {
-            let size = usize::try_from(size_of(module, element)?).ok()?;
+            let layout = layout_at(module, element, 1).ok_or(Unsupported)?;
+            let size = usize::try_from(layout.size).map_err(|_| Unsupported)?;
+            if size.checked_mul(*length) != Some(bytes.len()) {
+                return Err(Unsupported);
+            }
             let mut entries = Vec::with_capacity(*length);
             for index in 0..*length {
-                let start = index.checked_mul(size)?;
-                entries.push((
-                    index as i128,
-                    decode(
-                        bytes.get(start..start + size)?,
-                        element,
-                        value,
-                        module,
-                        origins,
-                    )?,
-                ));
+                let start = index * size;
+                let element_bytes = &bytes[start..start + size];
+                let entry = match element.as_ref() {
+                    Sctype::Struct(tag) => {
+                        decode_struct(element_bytes, tag, value, &layout, module, origins)?
+                    }
+                    _ => decode(element_bytes, element, value, module, origins)?,
+                };
+                entries.push((index as i128, entry));
             }
-            Some(Value::Map {
+            Ok(Value::Map {
                 entries,
                 default: None,
             })
         }
         (Sctype::Integer(IntegerType::Bool), BaseType::Bool) => match bytes {
-            [0] => Some(bool_value(false)),
-            [1] => Some(bool_value(true)),
-            _ => None,
+            [0] => Ok(bool_value(false)),
+            [1] => Ok(bool_value(true)),
+            [_] => Err(DecodeError::InvalidBoolRepresentation),
+            _ => Err(Unsupported),
         },
+        _ if Some(bytes.len() as u64) == size_of(module, ct) => {
+            decode_scalar(bytes, ct, expected, origins).ok_or(Unsupported)
+        }
+        _ => Err(Unsupported),
+    }
+}
+
+fn decode_struct(
+    bytes: &[u8],
+    tag: &Sym,
+    expected: &BaseType,
+    layout: &Layout,
+    module: &SpecModule,
+    origins: &dyn Fn(u64) -> PointerOrigin,
+) -> Result<Value, DecodeError> {
+    use DecodeError::Unsupported;
+    if !matches!(expected, BaseType::Struct(expected_tag) if expected_tag == tag)
+        || bytes.len() as u64 != layout.size
+    {
+        return Err(Unsupported);
+    }
+    let mut fields = Vec::with_capacity(layout.members.len());
+    for member in &layout.members {
+        let (member_bytes, bt) = (|| {
+            let start = usize::try_from(member.offset).ok()?;
+            let end = start.checked_add(usize::try_from(member.size).ok()?)?;
+            Some((bytes.get(start..end)?, member.ct.to_base_type()?))
+        })()
+        .ok_or(Unsupported)?;
+        let field = decode(member_bytes, &member.ct, &bt, module, origins)?;
+        fields.push((member.id.clone(), field));
+    }
+    Ok(Value::Struct {
+        tag: tag.clone(),
+        fields,
+    })
+}
+
+fn decode_scalar(
+    bytes: &[u8],
+    ct: &Sctype,
+    expected: &BaseType,
+    origins: &dyn Fn(u64) -> PointerOrigin,
+) -> Option<Value> {
+    match (ct, expected) {
         (Sctype::Integer(ty), BaseType::Bits(sign, width)) => {
             let _ = ty.is_signed()?;
             let n = little_int(bytes, *sign == Sign::Signed)?;

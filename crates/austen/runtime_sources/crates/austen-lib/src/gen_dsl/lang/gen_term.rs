@@ -395,4 +395,40 @@ impl GenTerm {
         };
         f(rebuilt)
     }
+
+    pub fn children(&self) -> impl DoubleEndedIterator<Item = &GenTerm> {
+        let (first, second): (Option<&GenTerm>, Option<&GenTerm>) = match &self.term {
+            GenTermKind::Arbitrary | GenTermKind::Call { .. } | GenTermKind::Return(_) => {
+                (None, None)
+            }
+            GenTermKind::WriteChoice { rest, .. }
+            | GenTermKind::Asgn { rest, .. }
+            | GenTermKind::Assert { rest, .. } => (Some(rest), None),
+            GenTermKind::Map { body, .. } | GenTermKind::Scope { body, .. } => (Some(body), None),
+            GenTermKind::LetStar { value, rest, .. } => (Some(value), Some(rest)),
+            GenTermKind::Ite { then_, else_, .. } => (Some(then_), Some(else_)),
+        };
+        first.into_iter().chain(second)
+    }
+
+    pub fn pre_order(&self) -> impl Iterator<Item = &GenTerm> {
+        let mut next = Some(self);
+        let mut siblings = Vec::new();
+        std::iter::from_fn(move || {
+            let node = next.take().or_else(|| siblings.pop())?;
+            let mut children = node.children();
+            next = children.next();
+            siblings.extend(children.rev());
+            Some(node)
+        })
+    }
+
+    pub fn callees(&self) -> SymSet {
+        self.pre_order()
+            .filter_map(|node| match &node.term {
+                GenTermKind::Call { fsym, .. } => Some(fsym.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 }

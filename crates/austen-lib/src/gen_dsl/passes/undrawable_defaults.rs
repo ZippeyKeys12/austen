@@ -51,7 +51,7 @@ fn sanitize(it: IndexTerm) -> IndexTerm {
     it.map_post(&mut |node| {
         let (term, bt) = node.into_parts();
         match term {
-            Term::Const(Const::InputDefault(ty)) if DefaultChoice::width_for(&ty).is_err() => {
+            Term::Const(Const::InputDefault(ty)) if DefaultChoice::validate_type(&ty).is_err() => {
                 IndexTerm {
                     term: Term::Const(Const::Unknown(ty)),
                     bt,

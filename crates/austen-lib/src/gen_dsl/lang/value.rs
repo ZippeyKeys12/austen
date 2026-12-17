@@ -105,6 +105,13 @@ impl Scalar {
         normalize_bits(sign, width, v.into()).map(|n| Scalar::Bits(sign, width, n))
     }
 
+    pub(crate) fn as_uintptr(&self) -> Option<u64> {
+        match self {
+            Self::Bits(Sign::Unsigned, 64, n) => u64::try_from(n).ok(),
+            _ => None,
+        }
+    }
+
     pub fn as_int(&self) -> Option<i128> {
         match self {
             Scalar::Int(n) | Scalar::Bits(_, _, n) => i128::try_from(n).ok(),

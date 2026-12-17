@@ -13,20 +13,15 @@ use enum_dispatch::enum_dispatch;
 
 pub const TRUST: Trust = Trust::Checked;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
-pub enum HarnessKind {
-    Forkserver,
-    InProcess,
+stable_tokens! {
+    pub enum HarnessKind {
+        Forkserver => "forkserver",
+        InProcess => "in-process",
+    }
+    no serde;
 }
 
 impl HarnessKind {
-    pub fn token(self) -> &'static str {
-        match self {
-            HarnessKind::Forkserver => "forkserver",
-            HarnessKind::InProcess => "in-process",
-        }
-    }
-
     pub fn of_link(link: Option<&crate::external::HarnessLink>) -> HarnessKind {
         match link {
             Some(link) if link.driver_symbol.is_some() => HarnessKind::InProcess,

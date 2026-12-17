@@ -1,56 +1,30 @@
-use strum::{EnumCount, EnumIter, IntoEnumIterator};
+use strum::IntoEnumIterator;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, EnumIter, EnumCount)]
-pub enum RejectReason {
-    AssertFailed,
-    AssertUnevaluatable,
-    AssertForall,
-    ScopeKey,
-    IteCond,
-    CallDepth,
-    RecursionBudget,
-    CallArg,
-    MapBound,
-    AsgnUnevaluatable,
-    AsgnOutOfBounds,
-    AsgnOverlap,
-    PointerCapacity,
-    GeneratorTimeout,
-    LetExhausted,
-    RepairCapacity,
-    SearchBudget,
-    PathUnsat,
-    SolverUnknown,
-    SolverUnsupported,
-    ModelInvalid,
-}
-
-impl RejectReason {
-    pub fn token(self) -> &'static str {
-        match self {
-            RejectReason::AssertFailed => "assert-failed",
-            RejectReason::AssertUnevaluatable => "assert-unevaluatable",
-            RejectReason::AssertForall => "assert-forall",
-            RejectReason::ScopeKey => "scope-key",
-            RejectReason::IteCond => "ite-cond",
-            RejectReason::CallDepth => "call-depth",
-            RejectReason::RecursionBudget => "recursion-budget",
-            RejectReason::CallArg => "call-arg",
-            RejectReason::MapBound => "map-bound",
-            RejectReason::AsgnUnevaluatable => "asgn-unevaluatable",
-            RejectReason::AsgnOutOfBounds => "asgn-out-of-bounds",
-            RejectReason::AsgnOverlap => "asgn-overlap",
-            RejectReason::PointerCapacity => "pointer-capacity",
-            RejectReason::LetExhausted => "let-exhausted",
-            RejectReason::RepairCapacity => "repair-capacity",
-            RejectReason::SearchBudget => "search-budget",
-            RejectReason::GeneratorTimeout => "generator-timeout",
-            RejectReason::PathUnsat => "path-unsat",
-            RejectReason::SolverUnknown => "solver-unknown",
-            RejectReason::SolverUnsupported => "solver-unsupported",
-            RejectReason::ModelInvalid => "model-invalid",
-        }
+stable_tokens! {
+    pub enum RejectReason {
+        AssertFailed => "assert-failed",
+        AssertUnevaluatable => "assert-unevaluatable",
+        AssertForall => "assert-forall",
+        ScopeKey => "scope-key",
+        IteCond => "ite-cond",
+        CallDepth => "call-depth",
+        RecursionBudget => "recursion-budget",
+        CallArg => "call-arg",
+        MapBound => "map-bound",
+        AsgnUnevaluatable => "asgn-unevaluatable",
+        AsgnOutOfBounds => "asgn-out-of-bounds",
+        AsgnOverlap => "asgn-overlap",
+        PointerCapacity => "pointer-capacity",
+        GeneratorTimeout => "generator-timeout",
+        LetExhausted => "let-exhausted",
+        RepairCapacity => "repair-capacity",
+        SearchBudget => "search-budget",
+        PathUnsat => "path-unsat",
+        SolverUnknown => "solver-unknown",
+        SolverUnsupported => "solver-unsupported",
+        ModelInvalid => "model-invalid",
     }
+    no serde;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

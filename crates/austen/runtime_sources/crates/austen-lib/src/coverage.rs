@@ -5,62 +5,24 @@ use crate::wire::EdgeSet;
 
 const HEADER: &str = "austen-corpus-journal 1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provenance {
-    Seed,
-    Calibration,
-    Novel,
-    Recorded,
-    Tool,
+stable_tokens! {
+    pub enum Provenance {
+        Seed => "seed",
+        Calibration => "calibration",
+        Novel => "novel",
+        Recorded => "recorded",
+        Tool => "tool",
+    }
+    no serde;
 }
 
-impl Provenance {
-    pub fn token(self) -> &'static str {
-        match self {
-            Provenance::Seed => "seed",
-            Provenance::Calibration => "calibration",
-            Provenance::Novel => "novel",
-            Provenance::Recorded => "recorded",
-            Provenance::Tool => "tool",
-        }
+stable_tokens! {
+    pub enum Timing {
+        Observed => "observed",
+        Mtime => "mtime",
+        Unknown => "unknown",
     }
-
-    pub(crate) fn parse(token: &str) -> Option<Provenance> {
-        match token {
-            "seed" => Some(Provenance::Seed),
-            "calibration" => Some(Provenance::Calibration),
-            "novel" => Some(Provenance::Novel),
-            "recorded" => Some(Provenance::Recorded),
-            "tool" => Some(Provenance::Tool),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Timing {
-    Observed,
-    Mtime,
-    Unknown,
-}
-
-impl Timing {
-    pub fn token(self) -> &'static str {
-        match self {
-            Timing::Observed => "observed",
-            Timing::Mtime => "mtime",
-            Timing::Unknown => "unknown",
-        }
-    }
-
-    fn parse(token: &str) -> Option<Timing> {
-        match token {
-            "observed" => Some(Timing::Observed),
-            "mtime" => Some(Timing::Mtime),
-            "unknown" => Some(Timing::Unknown),
-            _ => None,
-        }
-    }
+    no serde;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,8 +253,8 @@ pub fn read_runs_from(path: &Path, offset: u64) -> Option<Vec<RunSection>> {
             }
             Some("kept") => {
                 let at_ms = words.next()?;
-                let why = Provenance::parse(words.next()?)?;
-                let timing = Timing::parse(words.next()?)?;
+                let why = Provenance::from_token(words.next()?)?;
+                let timing = Timing::from_token(words.next()?)?;
                 let path = words.next()?;
                 let bytes = words.next()?.parse().ok()?;
                 let entry = Entry {

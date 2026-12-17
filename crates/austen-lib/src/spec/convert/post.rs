@@ -127,7 +127,7 @@ pub fn transform_post(module: &SpecModule, at: &ArgType<()>, ens: &Ensures) -> P
         .free_vars_bts()
         .into_keys()
         .filter(|sym| !bound.contains(sym))
-        .map(|sym| sym.name.clone().unwrap_or_else(|| sym.num.to_string()))
+        .map(|sym| sym.pp_string())
         .collect();
     if !unresolved.is_empty() {
         return Post::Unsupported {
@@ -151,7 +151,7 @@ pub fn transform_post(module: &SpecModule, at: &ArgType<()>, ens: &Ensures) -> P
                     reason: format!(
                         "ensures predicate {} clause {clause_index} returns {terminal_bt:?}, \
                          but the predicate declares {:?}",
-                        display_sym(&pred.name),
+                        pred.name.pp_string(),
                         pred.oarg,
                     ),
                 };
@@ -184,7 +184,7 @@ fn validate_chain<'a, I>(
             Request::Q { q, permission, .. } => {
                 let checked = crate::spec::post::check_quantified_request(bt, &q.1).and_then(
                     |(_, value_bt)| {
-                        crate::spec::post::check_quantified_permission(permission, &q.0)
+                        crate::spec::post::check_quantified_permission(permission, &q.0, &q.1)
                             .map(|_| value_bt)
                     },
                 );
@@ -193,7 +193,7 @@ fn validate_chain<'a, I>(
                     Err(reason) => {
                         return Err(match owner {
                             Some(pred) => {
-                                format!("ensures predicate {}: {reason}", display_sym(&pred.name))
+                                format!("ensures predicate {}: {reason}", pred.name.pp_string())
                             }
                             None => reason.to_string(),
                         });
@@ -236,7 +236,7 @@ fn validate_chain<'a, I>(
                 return Err(format!(
                     "{} takes unknown predicate {}",
                     owner_prefix(owner),
-                    display_sym(name)
+                    name.pp_string()
                 ));
             };
             let clauses = validate_predicate_call(iargs, value_bt, pred, owner)?;
@@ -258,7 +258,7 @@ fn validate_predicate_call<'a>(
         format!(
             "{} call to predicate {}: {reason}",
             owner_prefix(owner),
-            display_sym(&pred.name)
+            pred.name.pp_string()
         )
     })
 }
@@ -275,13 +275,9 @@ fn chain_terminal<I>(lat: &Lat<I>) -> &I {
 
 fn owner_prefix(owner: Option<&PredicateDef>) -> String {
     match owner {
-        Some(pred) => format!("ensures predicate {}", display_sym(&pred.name)),
+        Some(pred) => format!("ensures predicate {}", pred.name.pp_string()),
         None => "ensures".into(),
     }
-}
-
-fn display_sym(sym: &Sym) -> String {
-    sym.name.clone().unwrap_or_else(|| sym.num.to_string())
 }
 
 fn generator_bindings(at: &ArgType<()>) -> SymSet {

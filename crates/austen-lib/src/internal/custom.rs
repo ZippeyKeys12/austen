@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
+use crate::gen_dsl::lang::call_graph::CallGraph;
 use crate::gen_dsl::{
     BaseType, GenModule, GenTerm, GenTermKind, Id, IndexTerm, Pattern, PatternKind, ScopeName,
     Sctype, Sym, Term,
@@ -109,7 +110,8 @@ impl CustomProducer {
                 }
             }
         }
-        let graph = module.call_graph();
+        let call_edges = module.call_graph();
+        let calls = CallGraph::new(&call_edges);
         for (name, def) in &module.defs {
             unique(
                 def.iargs.iter().map(|(name, _)| name),
@@ -146,17 +148,10 @@ impl CustomProducer {
                     ));
                 }
             }
-            let mut pending: Vec<_> = graph.get(name).into_iter().flatten().cloned().collect();
-            let mut visited = BTreeSet::new();
-            while let Some(next) = pending.pop() {
-                if next == *name && def.rec_size_arg.is_none() {
-                    return Err(format!(
-                        "recursive generator {name:?} has no recursion-size metadata"
-                    ));
-                }
-                if visited.insert(next.clone()) {
-                    pending.extend(graph.get(&next).into_iter().flatten().cloned());
-                }
+            if calls.is_recursive(name) && def.rec_size_arg.is_none() {
+                return Err(format!(
+                    "recursive generator {name:?} has no recursion-size metadata"
+                ));
             }
             if def.body.bt != def.oarg {
                 return Err(format!(

@@ -29,6 +29,7 @@ use crate::internal::{
 struct FunctionTree {
     post_defaults: DefaultTypes,
     target_id: u8,
+    recording_position: usize,
     name: String,
     generator: Sym,
     custom_source: Option<PathBuf>,
@@ -95,6 +96,7 @@ pub struct TreeGenerator {
     name: &'static str,
     trust: crate::wire::Trust,
     functions: Vec<FunctionTree>,
+    recording_functions: Vec<Option<usize>>,
     wire_module: Arc<GenModule>,
     incoming: Incoming,
     members: Vec<Member>,
@@ -275,15 +277,32 @@ impl TreeGenerator {
 
         let incoming = incoming.into();
 
+        let recording_ids = &production_modules.recording_target_ids;
+        let recording_count = if recording_ids.is_empty() {
+            functions.len()
+        } else {
+            recording_ids.len()
+        };
+        let mut recording_functions = vec![None; recording_count];
         let opened = functions
             .into_iter()
-            .map(|function| {
+            .enumerate()
+            .map(|(position, function)| {
                 let CampaignFunction {
                     post_defaults,
                     target_id,
                     name,
                     generator,
                 } = function;
+                let recording_position = if recording_ids.is_empty() {
+                    position
+                } else {
+                    recording_ids
+                        .iter()
+                        .position(|id| *id == target_id)
+                        .expect("runnable functions are a subset of the selected IDs")
+                };
+                recording_functions[recording_position] = Some(position);
                 let custom = production_modules.custom_for(target_id);
                 let custom_interface = custom.map(|custom| {
                     custom
@@ -366,6 +385,7 @@ impl TreeGenerator {
                 Ok(FunctionTree {
                     post_defaults,
                     target_id,
+                    recording_position,
                     stats: FunctionStats {
                         members: member_stats,
                         ..FunctionStats::new(target_id, name.clone())
@@ -433,6 +453,7 @@ impl TreeGenerator {
             name,
             trust: production_modules.trust(),
             functions: opened,
+            recording_functions,
             wire_module,
             incoming,
             members,
@@ -456,6 +477,14 @@ impl TreeGenerator {
         &mut self,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<AustenInput>, GeneratorError> {
+        self.next_input_for_function_until(stop, None)
+    }
+
+    fn next_input_for_function_until(
+        &mut self,
+        stop: &dyn Fn() -> bool,
+        function_position: Option<usize>,
+    ) -> Result<Option<AustenInput>, GeneratorError> {
         self.last_attempt = None;
         if stop() {
             return Ok(None);
@@ -464,21 +493,39 @@ impl TreeGenerator {
             .expect("campaign validation rejects an empty function vector");
         let function_selector = &mut self.function_selector;
         let mut decisions = self.entropy.start_input_decisions();
-        let selected = decisions
-            .resolve(|rng| function_selector.select(count, rng) as u64)
+        let mut invalid_selection = None;
+        let recorded = decisions
+            .resolve(|rng| {
+                let position =
+                    function_position.unwrap_or_else(|| function_selector.select(count, rng));
+                match self.functions.get(position) {
+                    Some(function) => function.recording_position as u64,
+                    None => {
+                        invalid_selection = Some(FunctionSelectionError::OutOfRange {
+                            index: position as u64,
+                            functions: count.get(),
+                        });
+                        position as u64
+                    }
+                }
+            })
             .map_err(|error| {
                 debug_assert_eq!(error.decision, 0);
                 FunctionSelectionError::Truncated {
                     available: error.available,
                 }
             })?;
-        let selected = usize::try_from(selected)
+        if let Some(error) = invalid_selection {
+            return Err(error.into());
+        }
+        let selected = usize::try_from(recorded)
             .ok()
-            .filter(|selected| *selected < self.functions.len())
+            .and_then(|position| self.recording_functions.get(position))
             .ok_or(FunctionSelectionError::OutOfRange {
-                index: selected,
-                functions: self.functions.len(),
-            })?;
+                index: recorded,
+                functions: self.recording_functions.len(),
+            })?
+            .ok_or(FunctionSelectionError::Unsupported { index: recorded })?;
         let size_selector = &mut self.size_selector;
         let size = decisions
             .resolve(|rng| size_selector.select(rng).get())
@@ -652,11 +699,15 @@ impl Generator for TreeGenerator {
         self.name
     }
 
+    fn reset_size_policy(&mut self) {
+        self.size_selector.reset();
+    }
+
     fn poll_next(&mut self, cx: GenerateCx<'_>) -> Result<GeneratePoll, GeneratorError> {
         if cx.is_replay() && self.entropy.inputs_left() == 0 {
             return Ok(GeneratePoll::Exhausted);
         }
-        match self.next_input_until(&|| cx.is_stopped()) {
+        match self.next_input_for_function_until(&|| cx.is_stopped(), cx.function_position()) {
             Ok(Some(input)) => Ok(GeneratePoll::Input(input)),
             Ok(None) => Ok(GeneratePoll::Interrupted),
             Err(GeneratorError::Generation(GenFailure::RetriesExhausted { .. })) => {

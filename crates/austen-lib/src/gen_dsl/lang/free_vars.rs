@@ -144,7 +144,7 @@ pub fn free_vars_bts_list<'a>(its: impl IntoIterator<Item = &'a IndexTerm>) -> S
     out
 }
 
-fn pattern_binders<'a>(pat: &'a Pattern, out: &mut Vec<&'a Sym>) {
+pub(in crate::gen_dsl) fn pattern_binders<'a>(pat: &'a Pattern, out: &mut Vec<&'a Sym>) {
     let mut stack = vec![pat];
     while let Some(p) = stack.pop() {
         match &p.pattern {

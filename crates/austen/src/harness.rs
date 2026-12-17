@@ -95,6 +95,7 @@ pub struct Request<'a> {
     pub no_coverage: bool,
     pub function: Option<&'a str>,
     pub function_selector: Option<austen_lib::FunctionSelectorKind>,
+    pub budget: Option<austen_lib::Budget>,
     pub max_generator_size: Option<austen_lib::driver::TestCaseSize>,
     pub size_selector: Option<austen_lib::SizeSelectorKind>,
     pub generator_timeout: crate::args::GeneratorTimeout,
@@ -649,6 +650,7 @@ fn run(
     env: &[(String, String)],
     cwd: Option<&Path>,
     step: Step,
+    reporter: &observe::Reporter,
 ) -> Result<(), BuildError> {
     tracing::debug!(
         target: "austen::build",
@@ -664,6 +666,7 @@ fn run(
     for (key, value) in env {
         command.env(key, value);
     }
+    let _stderr = reporter.inherit_stderr();
     let status = command.status().map_err(|source| BuildError::Spawn {
         program: program.to_string(),
         step,
@@ -749,15 +752,21 @@ impl std::ops::Deref for TargetGlobal {
 }
 
 fn generate(req: &Request) -> Result<Generated, BuildError> {
-    let json = std::fs::read_to_string(req.spec).map_err(|source| BuildError::Read {
-        path: req.spec.to_path_buf(),
-        source,
-    })?;
-    let module =
-        austen_lib::spec::SpecModule::from_json(&json).map_err(|e| BuildError::ParseSpec {
-            path: req.spec.to_path_buf(),
-            message: e.to_string(),
-        })?;
+    let module = match req.custom_generators {
+        Some(sources) => std::borrow::Cow::Borrowed(sources.spec()),
+        None => {
+            let json = std::fs::read_to_string(req.spec).map_err(|source| BuildError::Read {
+                path: req.spec.to_path_buf(),
+                source,
+            })?;
+            std::borrow::Cow::Owned(austen_lib::spec::SpecModule::from_json(&json).map_err(
+                |e| BuildError::ParseSpec {
+                    path: req.spec.to_path_buf(),
+                    message: e.to_string(),
+                },
+            )?)
+        }
+    };
     let callable_main = module
         .functions
         .iter()
@@ -1240,7 +1249,14 @@ pub fn build(req: &Request) -> Result<Built, BuildError> {
             write(&source_path, &source)?;
             {
                 let _phase = req.reporter.phase(observe::Phase::CompileTarget);
-                run(&cc, args, &cc_env, req.compile_cwd, Step::CompileTarget)?;
+                run(
+                    &cc,
+                    args,
+                    &cc_env,
+                    req.compile_cwd,
+                    Step::CompileTarget,
+                    req.reporter,
+                )?;
             }
             write(&req.dir.join(TARGET_RECIPE_NAME), &target_recipe)?;
             compiled = true;
@@ -1354,6 +1370,7 @@ pub fn build(req: &Request) -> Result<Built, BuildError> {
                         command = %shell_line(command.program(), command.args()),
                         "running",
                     );
+                    req.reporter.inherit_stderr()
                 })
                 .map_err(preparation_error)?;
         }
@@ -1364,7 +1381,14 @@ pub fn build(req: &Request) -> Result<Built, BuildError> {
 
     if !up_to_date {
         let _phase = req.reporter.phase(observe::Phase::CompileHarness);
-        run(&cmds.rustc, &cmds.rustc_args, &[], None, Step::LinkHarness)?;
+        run(
+            &cmds.rustc,
+            &cmds.rustc_args,
+            &[],
+            None,
+            Step::LinkHarness,
+            req.reporter,
+        )?;
     }
     validate_linked_globals(&harness, cmds.prepare.layout())?;
     if !up_to_date {
@@ -1563,12 +1587,27 @@ here=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)
     if req.ignore_custom_generators && req.engine_descriptor.producer_options {
         default("--ignore-custom-generators".into(), "\"$saved_producer\"");
     }
+    match req.budget {
+        Some(austen_lib::Budget::Seconds(seconds)) => {
+            default(format!("--duration={seconds}"), "\"$saved_timing\"");
+        }
+        Some(austen_lib::Budget::FunctionSeconds { seconds, .. }) => {
+            default(
+                format!("--function-duration={seconds}"),
+                "\"$saved_timing\" && \"$saved_producer\"",
+            );
+        }
+        Some(
+            austen_lib::Budget::Unbounded | austen_lib::Budget::Build | austen_lib::Budget::Tape,
+        )
+        | None => {}
+    }
     if let Some(selector) = req.function_selector.filter(|_| {
         req.engine_descriptor.function_selection == austen_lib::FunctionSelectionOwner::Austen
     }) {
         default(
             format!("--function-selector={}", selector.token()),
-            "\"$saved_live_policy\"",
+            "\"$saved_live_policy\" && \"$saved_selector\"",
         );
     }
     for arg in [
@@ -1586,59 +1625,88 @@ here=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)
     if let Some(engine) = req.engine {
         default(format!("--engine={engine}"), "\"$saved_engine\"");
     }
-    let production_only = req.pass_options.production_only_requests();
     for arg in pass_option_args(req.pass_options) {
-        let option = arg.split('=').next().expect("an argument has an option");
-        let production_only = production_only.iter().any(|(name, _)| *name == option);
-        if (production_only && !req.engine_descriptor.producer_options)
-            || (option == "--max-array-length" && !req.engine_descriptor.max_array_length)
-        {
-            continue;
-        }
-        let condition = if option == "--max-array-length" || production_only {
-            "\"$saved_producer\""
-        } else {
-            "true"
+        let condition = match pass_option_class(req.pass_options, &arg) {
+            PassOptionClass::ProductionOnly if !req.engine_descriptor.producer_options => continue,
+            PassOptionClass::ArrayBound if !req.engine_descriptor.max_array_length => continue,
+            PassOptionClass::ProductionOnly | PassOptionClass::ArrayBound => "\"$saved_producer\"",
+            PassOptionClass::Wire => "true",
         };
         default(arg, condition);
     }
-    let no_coverage = if req.no_coverage {
-        "--no-coverage "
-    } else {
-        ""
-    };
+    if req.no_coverage {
+        default("--no-coverage".into(), "true");
+    }
     let allow_unstable_addresses = if req.allow_unstable_addresses {
         "--allow-unstable-addresses "
     } else {
         ""
     };
+    let executable = std::env::current_exe()
+        .ok()
+        .filter(|path| path.file_stem().is_some_and(|name| name == "austen"))
+        .unwrap_or_else(|| PathBuf::from("austen"));
+    let executable = shell_quote(&executable.display().to_string());
+    let wire_options = wire_options_header(req.pass_options);
     let run_sh = format!(
         r#"{header}
-"$here/build.sh"
-
+{wire_options}
 # Extra arguments override the saved campaign defaults. Replay and exact input
 # omit policies they do not use; choosing another engine drops its predecessor's
 # production settings. Wire conversion settings stay paired with this harness.
+# Campaign timing survives engine and selector changes unless replaced by
+# --duration, --function-duration, or an explicit engine stage budget.
+# Tree-only function timing follows the saved producer settings.
+# Function timing selects functions itself, so it retires a saved selector.
 # Values stay quoted, including paths containing spaces.
 saved_engine=true
 saved_function=true
 saved_producer=true
 saved_live_policy=true
+saved_selector=true
+saved_timing=true
+exact_input=false
+engine_value_pending=false
 for argument do
+    if "$engine_value_pending"; then
+        case "$argument" in
+            *:*) saved_timing=false ;;
+        esac
+        engine_value_pending=false
+        continue
+    fi
     case "$argument" in
         --input|--input=*)
+            exact_input=true
             saved_engine=false
             saved_function=false
             saved_producer=false
-            saved_live_policy=false ;;
-        --replay|--replay=*) saved_live_policy=false ;;
+            saved_live_policy=false
+            saved_timing=false ;;
+        --replay|--replay=*)
+            saved_live_policy=false
+            saved_timing=false ;;
+        --build-only|--duration|--duration=*)
+            saved_timing=false ;;
+        --function-duration|--function-duration=*)
+            saved_selector=false
+            saved_timing=false ;;
         --engine|--engine=*)
             saved_engine=false
             saved_producer=false
-            saved_live_policy=false ;;
+            saved_live_policy=false
+            case "$argument" in
+                --engine) engine_value_pending=true ;;
+                --engine=*:*) saved_timing=false ;;
+            esac ;;
         --) break ;;
     esac
 done
+# Exact bytes use the retained binary even if its original sources are gone.
+# A missing binary still needs the saved build; campaigns always rebuild it.
+if ! "$exact_input" || [ ! -x "$here/harness" ]; then
+    "$here/build.sh"
+fi
 has_option() {{
     option=$1
     shift
@@ -1651,8 +1719,8 @@ has_option() {{
     return 1
 }}
 {defaults}
-exec austen test --harness="$here/harness" "$here/spec.json" \
-    {no_coverage}{allow_unstable_addresses}--crashes="$here/crashes" --work="$here" "$@"
+exec {executable} test --harness="$here/harness" "$here/spec.json" \
+    {allow_unstable_addresses}--crashes="$here/crashes" --work="$here" "$@"
 "#,
     );
 
@@ -1669,6 +1737,42 @@ exec austen test --harness="$here/harness" "$here/spec.json" \
         }
     }
     Ok(())
+}
+
+pub(crate) fn saved_run_script(
+    harness: &Path,
+    spec: &Path,
+    options: austen_lib::driver::PassOptions,
+) -> Option<PathBuf> {
+    let harness = std::fs::canonicalize(harness).ok()?;
+    let directory = harness.parent()?;
+    if std::fs::canonicalize(directory.join("harness")).ok()? != harness {
+        return None;
+    }
+    let script = directory.join("run.sh");
+    let contents = std::fs::read_to_string(&script).ok()?;
+    let header = wire_options_header(options);
+    if !contents.lines().any(|line| line == header) {
+        return None;
+    }
+    let identity = |path: &Path| {
+        austen_lib::driver::spec_without_generators(&std::fs::read_to_string(path).ok()?).ok()
+    };
+    if identity(&directory.join("spec.json"))? != identity(spec)? {
+        return None;
+    }
+    Some(script)
+}
+
+fn wire_options_header(options: austen_lib::driver::PassOptions) -> String {
+    let wire: Vec<_> = pass_option_args(options)
+        .into_iter()
+        .filter(|arg| pass_option_class(options, arg) == PassOptionClass::Wire)
+        .collect();
+    format!(
+        "# Austen wire options: {}",
+        serde_json::to_string(&wire).expect("CLI strings serialize"),
+    )
 }
 
 pub(crate) fn max_generator_size_arg(
@@ -1697,10 +1801,35 @@ pub(crate) fn chain_discard_limit_arg(limit: Option<std::num::NonZeroU64>) -> Op
     limit.map(|limit| format!("--chain-discard-limit={limit}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassOptionClass {
+    Wire,
+    ProductionOnly,
+    ArrayBound,
+}
+
+pub(crate) fn pass_option_class(
+    options: austen_lib::driver::PassOptions,
+    arg: &str,
+) -> PassOptionClass {
+    let option = arg.split('=').next().expect("an argument has an option");
+    if option == "--max-array-length" {
+        PassOptionClass::ArrayBound
+    } else if options
+        .production_only_requests()
+        .iter()
+        .any(|(name, _)| *name == option)
+    {
+        PassOptionClass::ProductionOnly
+    } else {
+        PassOptionClass::Wire
+    }
+}
+
 pub(crate) fn pass_option_args(options: austen_lib::driver::PassOptions) -> Vec<String> {
     let mut args = Vec::new();
     if options.inline != austen_lib::driver::InlineMode::Nothing {
-        args.push(format!("--inline={}", options.inline.as_str()));
+        args.push(format!("--inline={}", options.inline.token()));
     }
     if let Some(max) = options.max_unfolds {
         args.push(format!("--max-unfolds={max}"));

@@ -37,6 +37,10 @@ impl DslFormatter {
         render(&self.term(term), self.width)
     }
 
+    pub fn render_index(&self, index: &IndexTerm) -> String {
+        render(&self.index(index, 0), self.width)
+    }
+
     pub fn render_def(&self, def: &GenDef) -> String {
         render(&self.def(def), self.width)
     }
@@ -562,41 +566,18 @@ impl DslFormatter {
     }
 
     fn binop(&self, op: BinOp, left: &IndexTerm, right: &IndexTerm, parent_prec: u8) -> Doc {
-        match op {
-            BinOp::Implies => self.call("implies", vec![self.index(left, 0), self.index(right, 0)]),
-            BinOp::Exp => self.call("power", vec![self.index(left, 0), self.index(right, 0)]),
-            BinOp::Mod => self.call("mod", vec![self.index(left, 0), self.index(right, 0)]),
-            BinOp::Min => self.call("min", vec![self.index(left, 0), self.index(right, 0)]),
-            BinOp::Max => self.call("max", vec![self.index(left, 0), self.index(right, 0)]),
-            BinOp::SetUnion => self.call("union", vec![self.index(left, 0), self.index(right, 0)]),
-            BinOp::SetIntersection => {
-                self.call("inter", vec![self.index(left, 0), self.index(right, 0)])
+        match binop_syntax(op) {
+            BinOpSyntax::Call(name) => {
+                self.call(name, vec![self.index(left, 0), self.index(right, 0)])
             }
-            BinOp::SetDifference => self.call(
-                "difference",
-                vec![self.index(left, 0), self.index(right, 0)],
-            ),
-            BinOp::SetMember => {
-                self.call("member", vec![self.index(left, 0), self.index(right, 0)])
+            BinOpSyntax::Infix(operator) => {
+                let parent_prec = if matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight) {
+                    parent_prec.max(1)
+                } else {
+                    parent_prec
+                };
+                self.infix(parent_prec, operator, left, right)
             }
-            BinOp::Subset => self.call("subset", vec![self.index(left, 0), self.index(right, 0)]),
-            BinOp::And => self.infix(parent_prec, (5, "&&", 5, 5), left, right),
-            BinOp::Or => self.infix(parent_prec, (4, "||", 4, 4), left, right),
-            BinOp::Add => self.infix(parent_prec, (12, "+", 12, 12), left, right),
-            BinOp::Sub => self.infix(parent_prec, (12, "-", 12, 13), left, right),
-            BinOp::Mul => self.infix(parent_prec, (13, "*", 13, 13), left, right),
-            BinOp::Div => self.infix(parent_prec, (13, "/", 14, 14), left, right),
-            BinOp::Rem => self.infix(parent_prec, (13, "%", 14, 14), left, right),
-            BinOp::BwXor => self.infix(parent_prec, (7, "^", 7, 7), left, right),
-            BinOp::BwAnd => self.infix(parent_prec, (8, "&", 8, 8), left, right),
-            BinOp::BwOr => self.infix(parent_prec, (6, "|", 6, 6), left, right),
-            BinOp::ShiftLeft => self.infix(parent_prec.max(1), (0, "<<", 1, 1), left, right),
-            BinOp::ShiftRight => self.infix(parent_prec.max(1), (0, ">>", 1, 1), left, right),
-            BinOp::Lt | BinOp::LtPointer => self.infix(parent_prec, (10, "<", 10, 10), left, right),
-            BinOp::Le | BinOp::LePointer => {
-                self.infix(parent_prec, (10, "<=", 10, 10), left, right)
-            }
-            BinOp::Eq => self.infix(parent_prec, (9, "==", 9, 9), left, right),
         }
     }
 
@@ -729,7 +710,7 @@ impl DslFormatter {
     }
 
     fn id(&self, id: &Id) -> Doc {
-        Doc::text(id.0.clone())
+        Doc::text(id.0.to_string())
     }
 
     fn label(&self, label: &Label) -> Doc {
@@ -924,9 +905,60 @@ fn render(doc: &Doc, width: usize) -> String {
     out
 }
 
+pub(crate) fn base_type_text(bt: &BaseType) -> String {
+    render(&DslFormatter::default().bt(bt), usize::MAX)
+}
+
+pub(crate) fn c_type_text(ct: &Sctype) -> String {
+    render(&DslFormatter::default().sctype(ct), usize::MAX)
+}
+
+enum BinOpSyntax {
+    Call(&'static str),
+    Infix((u8, &'static str, u8, u8)),
+}
+
+fn binop_syntax(op: BinOp) -> BinOpSyntax {
+    use BinOpSyntax::{Call, Infix};
+
+    match op {
+        BinOp::Implies => Call("implies"),
+        BinOp::Exp => Call("power"),
+        BinOp::Mod => Call("mod"),
+        BinOp::Min => Call("min"),
+        BinOp::Max => Call("max"),
+        BinOp::SetUnion => Call("union"),
+        BinOp::SetIntersection => Call("inter"),
+        BinOp::SetDifference => Call("difference"),
+        BinOp::SetMember => Call("member"),
+        BinOp::Subset => Call("subset"),
+        BinOp::And => Infix((5, "&&", 5, 5)),
+        BinOp::Or => Infix((4, "||", 4, 4)),
+        BinOp::Add => Infix((12, "+", 12, 12)),
+        BinOp::Sub => Infix((12, "-", 12, 13)),
+        BinOp::Mul => Infix((13, "*", 13, 13)),
+        BinOp::Div => Infix((13, "/", 14, 14)),
+        BinOp::Rem => Infix((13, "%", 14, 14)),
+        BinOp::BwXor => Infix((7, "^", 7, 7)),
+        BinOp::BwAnd => Infix((8, "&", 8, 8)),
+        BinOp::BwOr => Infix((6, "|", 6, 6)),
+        BinOp::ShiftLeft => Infix((0, "<<", 1, 1)),
+        BinOp::ShiftRight => Infix((0, ">>", 1, 1)),
+        BinOp::Lt | BinOp::LtPointer => Infix((10, "<", 10, 10)),
+        BinOp::Le | BinOp::LePointer => Infix((10, "<=", 10, 10)),
+        BinOp::Eq => Infix((9, "==", 9, 9)),
+    }
+}
+
+pub(crate) fn binop_text(op: BinOp) -> &'static str {
+    match binop_syntax(op) {
+        BinOpSyntax::Call(name) | BinOpSyntax::Infix((_, name, _, _)) => name,
+    }
+}
+
 pub fn sym_text(symbol: &Sym) -> String {
     match &symbol.name {
         Some(name) => format!("{name}{{{}}}", symbol.num),
-        None => format!("a_{}", symbol.num),
+        None => format!("fresh_{}", symbol.num),
     }
 }

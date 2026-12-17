@@ -258,6 +258,7 @@ pub struct TestArgs {
     pub generator_timeout: Option<Duration>,
     pub chain_discard_limit: Option<NonZeroU64>,
     pub corpus_snapshot_interval: Option<Duration>,
+    pub function_duration_secs: Option<NonZeroU64>,
     pub mode: TestMode,
     pub function: Option<String>,
     pub ignore_custom_generators: bool,
@@ -317,6 +318,7 @@ impl TestArgs {
 
     pub fn reported_function_selector(&self) -> Option<FunctionSelectorKind> {
         (self.descriptor().function_selection == FunctionSelectionOwner::Austen
+            && self.function_duration_secs.is_none()
             && matches!(self.mode, TestMode::Campaign { .. } | TestMode::Build))
         .then_some(self.function_selector)
     }
@@ -440,12 +442,18 @@ test options:
                      ending the campaign. Requires --engine=libfuzzer when
                      supplied
   --duration=<time>  how long to keep testing, for any engine: seconds, or
-                     a span like 90s, 2m, 1h. Omit it — or pass 0, which
-                     every fuzzer already reads that way — to keep testing
-                     until you stop it (Ctrl-C), which is what a plain
-                     `austen test` does. To build without testing at all,
+                     a span like 90s, 2m, 1h. Omit both duration options,
+                     or pass --duration=0, to keep testing until you stop it
+                     (Ctrl-C), which is what a plain `austen test` does. To build without testing at all,
                      see --build-only. Not with a multi-stage --engine,
                      whose stages state their own budgets.
+  --function-duration=<time>
+                     test each selected function sequentially in source order
+                     for this many seconds, or a span like 30s, 2m. Positive;
+                     tree engines and single-stage tree-engine chains only.
+                     Excludes --duration, --function-selector, stage budgets,
+                     multi-stage schedules, --input, --replay and --build-only.
+                     Build and post-run processing time are additional.
   --corpus-snapshot-interval=<time>
                      coverage checkpoint grid, and live-corpus polling for
                      delegated engines: seconds, or a span like 30s, 2m. By
@@ -465,7 +473,8 @@ test options:
                      line out (behind the header) to run just that input.
                      Only a --record file is accepted, never a raw harness
                      input. Excludes --seed and --duration.
-  --function=<name>  test only this specified function       [all functions]
+  --function=<names> test these comma-separated functions in source order;
+                     repeated names are tested once         [all functions]
   --ignore-custom-generators
                      use specification-derived generators instead of any
                      custom generator files named by the specification
@@ -547,8 +556,9 @@ test options:
                      discards,timing,all; comma-separated, default off
   --tyche=<path>     write per-attempt Tyche JSON lines; Austen-driven runs,
                      --input and --replay; excludes --build-only
-  --exit-fast        stop a single-stage Austen-driven live campaign after its
-                     first target kill; validation and reporting still run
+  --exit-fast        stop one live stage at the first target kill observed by
+                     Austen or the first crash detected by honggfuzz.
+                     Validation and reporting still run.
   --strict-duration  make an explicit duration a strict pre-dispatch boundary;
                      a generated input that completes late is not tested or kept
   --fail-on-crash    exit 1 when crashes are found (default: exit 0)
@@ -558,8 +568,8 @@ test options:
   --color=<when>     auto | always | never (honours NO_COLOR)        [auto]
   --events=<path>    stream the run as JSON lines; `-` is stdout
   -q, --quiet        only print the summary
-  -v, -vv, -vvv      build commands and tool lifecycle; then protocol
-                     diagnostics; then a line per input (small runs only)
+  -v, -vv, -vvv      build/heap details, counters and tool lifecycle; then
+                     protocol diagnostics; then a line per input (small runs only)
       --trace-inputs the same as -vvv
 ";
 
@@ -606,7 +616,7 @@ struct RawSanity {
         value_name = "code",
         action = clap::ArgAction::Append,
         value_parser = clap::builder::PossibleValuesParser::new(
-            DiagnosticCode::ALL.map(DiagnosticCode::as_str),
+            DiagnosticCode::ALL.map(DiagnosticCode::token),
         ),
     )]
     suppress: Vec<String>,
@@ -674,6 +684,8 @@ struct RawTest {
     #[arg(long, value_name = "time")]
     duration: Option<String>,
     #[arg(long, value_name = "time")]
+    function_duration: Option<String>,
+    #[arg(long, value_name = "time")]
     corpus_snapshot_interval: Option<String>,
     #[arg(long)]
     build_only: bool,
@@ -685,7 +697,7 @@ struct RawTest {
     record: Option<PathBuf>,
     #[arg(long, value_name = "path")]
     replay: Option<PathBuf>,
-    #[arg(long, value_name = "name")]
+    #[arg(long, value_name = "names")]
     function: Option<String>,
     #[arg(long)]
     ignore_custom_generators: bool,
@@ -810,11 +822,8 @@ fn parse_inline(value: Option<&str>) -> Result<InlineMode, Usage> {
         return Ok(InlineMode::Nothing);
     };
     InlineMode::from_token(value).ok_or_else(|| {
-        let names: Vec<&str> = InlineMode::SPELLINGS
-            .iter()
-            .map(|(name, _)| *name)
-            .collect();
-        let (last, rest) = names.split_last().expect("SPELLINGS is non-empty");
+        let names = InlineMode::ALL.map(InlineMode::token);
+        let (last, rest) = names.split_last().expect("InlineMode has variants");
         Usage::new(format!(
             "--inline: expected {}, or {last}, got `{value}`",
             rest.join(", ")
@@ -968,15 +977,19 @@ fn parse_input_source(text: &str) -> Result<InputSource, Usage> {
     Ok(InputSource::Inline(AustenInput::from_bytes(bytes)))
 }
 
-fn parse_duration(v: &str) -> Result<u64, Usage> {
+fn parse_span(flag: &str, v: &str) -> Result<Duration, Usage> {
     if let Ok(secs) = v.parse::<u64>() {
-        return Ok(secs);
+        return Ok(Duration::from_secs(secs));
     }
-    let span = humantime::parse_duration(v).map_err(|_| {
+    humantime::parse_duration(v).map_err(|_| {
         Usage::new(format!(
-            "--duration: not a duration: {v} (write seconds, or a span like 90s, 2m)"
+            "{flag}: not a duration: {v} (write seconds, or a span like 90s, 2m)"
         ))
-    })?;
+    })
+}
+
+fn parse_duration(v: &str) -> Result<u64, Usage> {
+    let span = parse_span("--duration", v)?;
     if span.as_secs() == 0 && !span.is_zero() {
         return Err(Usage::new(format!(
             "--duration={v} rounds down to zero seconds, and zero means 'until \
@@ -987,17 +1000,16 @@ fn parse_duration(v: &str) -> Result<u64, Usage> {
     Ok(span.as_secs())
 }
 
+fn parse_function_duration(v: &str) -> Result<NonZeroU64, Usage> {
+    NonZeroU64::new(parse_span("--function-duration", v)?.as_secs()).ok_or_else(|| {
+        Usage::new(format!(
+            "--function-duration={v} must be at least one second"
+        ))
+    })
+}
+
 fn parse_corpus_snapshot_interval(v: &str) -> Result<Duration, Usage> {
-    let span = if let Ok(secs) = v.parse::<u64>() {
-        Duration::from_secs(secs)
-    } else {
-        humantime::parse_duration(v).map_err(|_| {
-            Usage::new(format!(
-                "--corpus-snapshot-interval: not a duration: {v} \
-                 (write seconds, or a span like 30s, 2m)"
-            ))
-        })?
-    };
+    let span = parse_span("--corpus-snapshot-interval", v)?;
     if span < Duration::from_secs(1) {
         return Err(Usage::new(format!(
             "--corpus-snapshot-interval={v} must be at least one second"
@@ -1120,7 +1132,29 @@ impl TryFrom<RawTest> for TestArgs {
             }
         }
 
+        if raw.function.as_deref().is_some_and(|selection| {
+            austen_lib::spec::function_selection_names(selection).any(str::is_empty)
+        }) {
+            return Err(Usage::new(
+                "--function requires nonempty function names separated by commas",
+            ));
+        }
         let duration = raw.duration.as_deref().map(parse_duration).transpose()?;
+        let function_duration_secs = raw
+            .function_duration
+            .as_deref()
+            .map(parse_function_duration)
+            .transpose()?;
+        if function_duration_secs.is_some() {
+            exclusive(
+                "--function-duration",
+                "each function has its own clock and runs sequentially in source order",
+                &[
+                    ("--duration", duration.is_some()),
+                    ("--function-selector", raw.function_selector.is_some()),
+                ],
+            )?;
+        }
         let corpus_snapshot_interval = raw
             .corpus_snapshot_interval
             .as_deref()
@@ -1212,6 +1246,7 @@ impl TryFrom<RawTest> for TestArgs {
         if input.is_some() {
             let mut flags = vec![
                 ("--duration", duration.is_some()),
+                ("--function-duration", function_duration_secs.is_some()),
                 ("--seed", raw.seed.is_some()),
                 ("--record", raw.record.is_some()),
                 ("--replay", raw.replay.is_some()),
@@ -1241,6 +1276,7 @@ impl TryFrom<RawTest> for TestArgs {
                 "--build-only builds and stages everything and tests nothing",
                 &[
                     ("--duration", duration.is_some()),
+                    ("--function-duration", function_duration_secs.is_some()),
                     ("--seed", raw.seed.is_some()),
                     ("--input", input.is_some()),
                     ("--record", raw.record.is_some()),
@@ -1259,6 +1295,11 @@ impl TryFrom<RawTest> for TestArgs {
             ));
         }
 
+        if raw.replay.is_some() && function_duration_secs.is_some() {
+            return Err(Usage::new(
+                "--replay and --function-duration are mutually exclusive: the recording is the budget",
+            ));
+        }
         if raw.replay.is_some() && duration.is_some() {
             return Err(Usage::new(
                 "--replay and --duration are mutually exclusive: \
@@ -1389,10 +1430,7 @@ impl TryFrom<RawTest> for TestArgs {
             .as_ref()
             .map_or(crate::registry::NEUTRAL_DESCRIPTOR, Schedule::descriptor);
         let mut unsupported = vec![
-            (
-                "--exit-fast",
-                raw.exit_fast && descriptor.loop_owner == austen_lib::LoopOwner::DelegatedTool,
-            ),
+            ("--exit-fast", raw.exit_fast && !descriptor.exit_fast),
             (
                 "--strict-duration",
                 raw.strict_duration
@@ -1402,6 +1440,11 @@ impl TryFrom<RawTest> for TestArgs {
                 "--tyche",
                 raw.tyche.is_some()
                     && descriptor.loop_owner == austen_lib::LoopOwner::DelegatedTool,
+            ),
+            (
+                "--function-duration",
+                function_duration_secs.is_some()
+                    && descriptor.function_selection != FunctionSelectionOwner::Austen,
             ),
             ("--seed", raw.seed.is_some() && !descriptor.generic_seed),
             ("--record", raw.record.is_some() && !descriptor.entropy_tape),
@@ -1472,6 +1515,7 @@ impl TryFrom<RawTest> for TestArgs {
                     ("--strict-duration", raw.strict_duration),
                     ("--harness", raw.harness.is_some()),
                     ("--duration", duration.is_some()),
+                    ("--function-duration", function_duration_secs.is_some()),
                 ],
             )?;
         }
@@ -1490,6 +1534,13 @@ impl TryFrom<RawTest> for TestArgs {
             )));
         }
 
+        if stated_single.is_some() && function_duration_secs.is_some() {
+            return Err(Usage::new(format!(
+                "--function-duration and --engine={} both bound the campaign: keep one budget",
+                selected.as_ref().expect("a stated budget has a schedule")
+            )));
+        }
+
         if raw.strict_duration {
             exclusive(
                 "--strict-duration",
@@ -1502,11 +1553,12 @@ impl TryFrom<RawTest> for TestArgs {
             )?;
             if stated_single
                 .or_else(|| duration.filter(|&seconds| seconds != 0))
+                .or_else(|| function_duration_secs.map(NonZeroU64::get))
                 .is_none()
             {
                 return Err(Usage::new(
                     "--strict-duration requires an explicit nonzero duration, from \
-                     --duration=<seconds> or a single --engine=<name>:<seconds> stage",
+                     --duration=<seconds>, --function-duration=<seconds>, or a single --engine=<name>:<seconds> stage",
                 ));
             }
         }
@@ -1615,6 +1667,7 @@ impl TryFrom<RawTest> for TestArgs {
             generator_timeout,
             chain_discard_limit,
             corpus_snapshot_interval,
+            function_duration_secs,
             mode,
             function: raw.function,
             ignore_custom_generators: raw.ignore_custom_generators,

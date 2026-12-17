@@ -14,17 +14,19 @@ pub mod reject;
 #[cfg(feature = "smt")]
 pub mod smt;
 pub mod stats;
+mod write_spans;
 
 pub use choice::draws;
 pub use choice::{
-    AsgnTarget, AsgnWrite, AttachError, Blind, Bv, Choice, ChoiceTape, ChoiceTree, Draw,
-    DrawSource, DrawTape, EntropyBacked, GenFailure, Label, MapCandidates, MapDomainError,
+    AsgnTarget, AsgnWrite, AttachError, AttemptOutcome, Blind, Bv, Choice, ChoiceTape, ChoiceTree,
+    Draw, DrawSource, DrawTape, EntropyBacked, GenFailure, Label, MapCandidates, MapDomainError,
     ParseOutput, ProduceCx, ReconstructError, RejectingProducer, Scope, ScopeError, ScopeId,
-    ScopeKey, ScopeMergeError, SiteGen, SizeArgError, SymbolicMapBounds, TapeParser,
-    TranslateError, TreeLinearizer, TreeProducer, asgn_target, bind_size_args, check_asgn_granted,
-    check_asgn_incoming, check_asgn_target_incoming, choice_of_value, evaluated_write_choice,
-    map_candidate_range, map_domain, map_permission_holds, request_evaluator, root_test_case_size,
-    symbolic_map_bounds, validate_size_args, write_choice_of,
+    ScopeKey, ScopeMergeError, SiteGen, SizeArgError, SymbolicMapBounds, SymbolicMapDomain,
+    TapeParser, TranslateError, TreeLinearizer, TreeProducer, asgn_target, begin_request,
+    bind_size_args, check_asgn_granted, check_asgn_incoming, check_asgn_target_incoming,
+    choice_of_value, evaluated_write_choice, map_candidate_range, map_domain, map_permission_holds,
+    request_evaluator, retry_attempts, root_test_case_size, symbolic_map_bounds,
+    symbolic_map_domain, validate_size_args, write_choice_of,
 };
 pub use dsl::{DEFAULT_DSL_WIDTH, DslFormatter, sym_text};
 pub use incoming::{
@@ -32,7 +34,8 @@ pub use incoming::{
     PublishedGlobal, global_layout, global_layout_tables, incoming_from_published,
 };
 pub use lang::eval::{
-    DefaultChoice, DefaultChoices, DefaultError, DefaultTypes, DefaultTypesError,
+    CertainDeclines, DefaultChoice, DefaultChoices, DefaultError, DefaultTypes, DefaultTypesError,
+    LazyEvaluator, Unsupported,
 };
 pub use lang::sym_scan;
 pub use lang::{
@@ -62,6 +65,7 @@ pub use rand_like::{
 pub use region::{Congruence, Region};
 pub use reject::{RejectReason, RejectTally};
 pub use stats::{SiteCount, SiteId, SiteIndex, SiteTally, TimingStats, Timings, merge_timings};
+pub use write_spans::{AddressLogic, Run, WriteSpans};
 
 pub const DEFAULT_HEAP_BYTES: u64 = 1 << 20;
 

@@ -3,7 +3,7 @@ use austen_lib::gen_dsl::choice::translate::{
     check_constraint_with_evaluator, evaluated_write_choice_with_evaluator, index_scalar,
     map_candidate_range_with_evaluator, spent_rec_size,
 };
-use austen_lib::gen_dsl::{GenDef, IndexTerm, LogicalConstraint, ScopeKey, ScopeName};
+use austen_lib::gen_dsl::{BinOp, GenDef, IndexTerm, LogicalConstraint, ScopeKey, ScopeName, Term};
 
 use super::*;
 
@@ -126,6 +126,10 @@ impl<M: Copy> Binder<'_, M> {
             self.budget -= 1;
         }
         self.checkpoint.restore(att, trie, env);
+        if failure.kind == FailureKind::PointerOrder {
+            self.replay_from = None;
+            return Ok(None);
+        }
         let correction = if matches!(&self.value.term, GenTermKind::Arbitrary)
             && address::supported(&self.value.bt)
             && let Some(requirement) = self
@@ -314,8 +318,17 @@ fn visit<'a, R: Rng + Rewind>(
                         att.reject(RejectReason::AsgnOutOfBounds);
                         Err(Stop::Fail(failure))
                     } else {
+                        let kind = match constraint {
+                            LogicalConstraint::T(IndexTerm {
+                                term: Term::Binop(BinOp::LtPointer | BinOp::LePointer, lhs, rhs),
+                                ..
+                            }) if lhs.as_sym().is_some() && rhs.as_sym().is_some() => {
+                                FailureKind::PointerOrder
+                            }
+                            _ => FailureKind::Assert,
+                        };
                         Err(att.fail(
-                            FailureKind::Assert,
+                            kind,
                             RejectReason::AssertFailed,
                             constraint.free_vars_bts().into_keys(),
                         ))

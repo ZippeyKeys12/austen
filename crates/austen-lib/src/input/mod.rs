@@ -31,6 +31,8 @@ pub enum FunctionSelectionError {
     Truncated { available: usize },
     #[error("function index {index} is out of range (active function count: {functions})")]
     OutOfRange { index: u64, functions: usize },
+    #[error("recorded function index {index} names a function with no runnable generator")]
+    Unsupported { index: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +95,7 @@ pub struct GenerateCx<'a> {
     wake_at: Instant,
     deadline: Option<Instant>,
     replay: bool,
+    function_position: Option<usize>,
 }
 
 impl<'a> GenerateCx<'a> {
@@ -102,6 +105,7 @@ impl<'a> GenerateCx<'a> {
             wake_at,
             deadline: None,
             replay,
+            function_position: None,
         }
     }
 
@@ -120,6 +124,15 @@ impl<'a> GenerateCx<'a> {
     pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
         self.deadline = if self.replay { None } else { deadline };
         self
+    }
+
+    pub fn with_function_position(mut self, position: Option<usize>) -> Self {
+        self.function_position = if self.replay { None } else { position };
+        self
+    }
+
+    pub fn function_position(&self) -> Option<usize> {
+        self.function_position
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -143,6 +156,8 @@ pub trait Generator {
     fn name(&self) -> &'static str;
 
     fn poll_next(&mut self, cx: GenerateCx<'_>) -> Result<GeneratePoll, GeneratorError>;
+
+    fn reset_size_policy(&mut self) {}
 
     fn trust(&self) -> Trust;
 

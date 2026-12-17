@@ -47,6 +47,19 @@ pub struct Capabilities {
     pub transport: Transport,
     pub austen_coverage: bool,
     pub blind: bool,
+    pub exit_fast: bool,
+}
+
+impl Capabilities {
+    pub(crate) fn validate_exit_fast(&self, build_only: bool) -> Result<(), &'static str> {
+        if build_only {
+            Err("--exit-fast requires a live campaign")
+        } else if !self.exit_fast {
+            Err("--exit-fast requires a campaign whose loop can stop after a finding")
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +145,7 @@ pub struct RunRequest<'a> {
     pub seeds_dir: &'a Path,
     pub out_dir: &'a Path,
     pub duration_secs: Option<u64>,
+    pub exit_fast: bool,
     pub generator: &'a Path,
     pub heap_bytes: u64,
     pub allow_unstable_addresses: bool,
@@ -193,25 +207,15 @@ pub struct Stats {
     pub execs_per_sec: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
-pub enum ExternalMode {
-    HonggfuzzAuto,
-    HonggfuzzPersistent,
-    HonggfuzzStdin,
-    LibFuzzerDirect,
-    LibFuzzerFork,
-}
-
-impl ExternalMode {
-    pub const fn token(self) -> &'static str {
-        match self {
-            ExternalMode::HonggfuzzAuto => "auto",
-            ExternalMode::HonggfuzzPersistent => "persistent",
-            ExternalMode::HonggfuzzStdin => "stdin",
-            ExternalMode::LibFuzzerDirect => "direct",
-            ExternalMode::LibFuzzerFork => "fork",
-        }
+stable_tokens! {
+    pub enum ExternalMode {
+        HonggfuzzAuto => "auto",
+        HonggfuzzPersistent => "persistent",
+        HonggfuzzStdin => "stdin",
+        LibFuzzerDirect => "direct",
+        LibFuzzerFork => "fork",
     }
+    no serde;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,6 +329,15 @@ pub trait DelegatedEngine {
     fn parse_stats(&self, text: &str) -> Stats;
 
     fn campaign(&self, req: &ExternalRequest<'_>) -> Result<ExternalOutcome, ExternalError> {
+        if req.exit_fast {
+            self.capabilities()
+                .validate_exit_fast(req.build_only)
+                .map_err(|why| ExternalError::Unrunnable {
+                    engine: self.name(),
+                    display_name: self.display_name(),
+                    why: why.into(),
+                })?;
+        }
         let snapshot_interval_invalid = req.corpus_snapshot_interval < Duration::from_secs(1)
             || req.corpus_snapshot_interval.as_millis() > u128::from(u64::MAX)
             || !req
@@ -354,9 +367,13 @@ pub trait DelegatedEngine {
         } else {
             let capture = prepare_capture(self, req, &staged);
             let tally = TallyReader::open(staged.tally.clone());
+            let stderr = (req.tool_output == ToolOutput::Inherit
+                && !matches!(staged.plan.stats, StatsSource::Captured { .. }))
+            .then(|| req.reporter.inherit_stderr());
             let child = self.launch(&staged, req)?;
             let (status, captured, capture_error) =
                 supervise(self, child, req, &staged, &tally, capture)?;
+            drop(stderr);
 
             if !req.cancel.is_cancelled() && !staged.plan.stats.ran(&status) {
                 return Err(ExternalError::Failed {
@@ -433,6 +450,7 @@ pub struct ExternalRequest<'a> {
     pub heap_bytes: u64,
     pub allow_unstable_addresses: bool,
     pub duration_secs: Option<u64>,
+    pub exit_fast: bool,
     pub corpus_snapshot_interval: Duration,
     pub build_only: bool,
     pub instrumented: bool,
@@ -442,19 +460,12 @@ pub struct ExternalRequest<'a> {
     pub cancel: &'a Cancel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapturedArtifactKind {
-    Corpus,
-    Crash,
-}
-
-impl CapturedArtifactKind {
-    fn token(self) -> &'static str {
-        match self {
-            CapturedArtifactKind::Corpus => "corpus",
-            CapturedArtifactKind::Crash => "crash",
-        }
+stable_tokens! {
+    pub enum CapturedArtifactKind {
+        Corpus => "corpus",
+        Crash => "crash",
     }
+    no serde;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -693,6 +704,7 @@ impl<T: Fuzzer> DelegatedEngine for T {
             seeds_dir: &launch_seeds,
             out_dir: &out,
             duration_secs: req.duration_secs,
+            exit_fast: req.exit_fast,
             generator: req.generator,
             heap_bytes: req.heap_bytes,
             allow_unstable_addresses: req.allow_unstable_addresses,
@@ -833,13 +845,6 @@ struct CapturedVersion {
     len: u64,
     fingerprint: u64,
     capture_path: PathBuf,
-}
-
-fn capture_fingerprint(bytes: &[u8]) -> u64 {
-    use std::hash::{DefaultHasher, Hasher};
-    let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
 }
 
 #[derive(Debug)]
@@ -1005,7 +1010,7 @@ impl CaptureSpool {
         let Some(bytes) = read_capture_source(&source_path, final_scan, cancel)? else {
             return Ok(());
         };
-        let fingerprint = capture_fingerprint(&bytes);
+        let fingerprint = crate::gen_dsl::fnv::fnv64(&bytes);
         if let Some(previous) = self.seen_by_source.get(&source_path) {
             for version in previous {
                 if version.len != bytes.len() as u64 || version.fingerprint != fingerprint {
@@ -1681,6 +1686,7 @@ fn supervise(
                     kind: CampaignKind::External,
                     elapsed,
                     budget: req.duration_secs.map(Duration::from_secs),
+                    function_progress: None,
                     inputs: None,
                     rejected: None,
                     rejections_total: None,
@@ -1761,7 +1767,10 @@ pub fn harness_env_for(
             crate::wire::GENERATOR_ENV.to_string(),
             generator.display().to_string(),
         ),
-        (crate::wire::TRUST_ENV.to_string(), trust.name().to_string()),
+        (
+            crate::wire::TRUST_ENV.to_string(),
+            trust.token().to_string(),
+        ),
         (
             crate::wire::HEAP_BYTES_ENV.to_string(),
             heap_bytes.to_string(),

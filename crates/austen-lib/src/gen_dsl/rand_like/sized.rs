@@ -65,6 +65,23 @@ pub fn uniform_in<R: Rng + ?Sized>(rng: &mut R, lo: i128, hi: i128) -> i128 {
     lo + i128::from(lemire::uniform_u64(rng, span))
 }
 
+fn choose_extremum<R: Rng + ?Sized>(rng: &mut R, size: u64) -> bool {
+    size <= 64 && lemire::uniform_u64(rng, 1u64 << (size / 2 + 1)) == 0
+}
+
+pub(in crate::gen_dsl) fn sized_integer<R: Rng + ?Sized>(rng: &mut R, size: TestCaseSize) -> i128 {
+    let radius = i128::from(size.get() - 1);
+    if choose_extremum(rng, size.get()) {
+        if lemire::uniform_u64(rng, 2) == 0 {
+            -radius
+        } else {
+            radius
+        }
+    } else {
+        uniform_in(rng, -radius, radius)
+    }
+}
+
 pub fn sized_bits<R: Rng + ?Sized>(rng: &mut R, size: u64, sign: Sign, width: u16) -> Option<i128> {
     let size = i128::from(size);
     if width == 0 {
@@ -102,11 +119,7 @@ pub fn sized_bits_with_extrema_skew<R: Rng + ?Sized>(
         Sign::Unsigned => width < 128,
         Sign::Signed => width < 127,
     };
-    if size > 64 || width == 0 || !extremum_fits {
-        return sized_bits(rng, size, sign, width);
-    }
-    let span = 1u64 << (size / 2 + 1);
-    if lemire::uniform_u64(rng, span) != 0 {
+    if width == 0 || !extremum_fits || !choose_extremum(rng, size) {
         return sized_bits(rng, size, sign, width);
     }
     Some(match sign {

@@ -2,6 +2,13 @@ pub const HEAP_BYTES_ENV: &str = "AUSTEN_HEAP_BYTES";
 
 pub use crate::gen_dsl::DEFAULT_HEAP_BYTES;
 
+pub fn heap_bytes(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(DEFAULT_HEAP_BYTES)
+}
+
 pub const HEAP_BASE_ENV: &str = "AUSTEN_HEAP_BASE";
 
 pub const ALLOW_UNSTABLE_ADDRESSES_ENV: &str = "AUSTEN_ALLOW_UNSTABLE_ADDRESSES";
@@ -37,7 +44,10 @@ impl HeapBase {
         })
     }
 
-    fn configured(value: Option<&str>, allow_unstable: bool) -> Result<Self, HeapBaseConfigError> {
+    pub fn configured(
+        value: Option<&str>,
+        allow_unstable: bool,
+    ) -> Result<Self, HeapBaseConfigError> {
         match value {
             Some(value) => match Self::parse(value)? {
                 HeapBase::Kernel if !allow_unstable => Err(HeapBaseConfigError::UnstableNotAllowed),

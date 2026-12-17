@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use z3::ast::Bool;
@@ -8,6 +9,7 @@ use z3::{Model, Params, SatResult};
 pub struct SolverConfig {
     pub timeout: Option<Duration>,
     pub memory_max_mb: Option<u64>,
+    pub work_limit: Option<NonZeroU32>,
 }
 
 impl SolverConfig {
@@ -38,6 +40,9 @@ impl SolverConfig {
         let mut params = Params::new();
         if let Some(ms) = self.timeout_ms() {
             params.set_u32("timeout", ms);
+        }
+        if let Some(work_limit) = self.work_limit {
+            params.set_u32("rlimit", work_limit.get());
         }
         params
     }

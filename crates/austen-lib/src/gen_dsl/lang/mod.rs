@@ -1,6 +1,7 @@
 pub mod base_type;
 pub mod bindings;
 pub mod bytes;
+pub(crate) mod call_graph;
 pub mod datatype;
 pub mod env;
 pub mod eval;
@@ -15,6 +16,7 @@ pub mod logical_constraint;
 pub mod logical_function;
 pub mod make_term;
 pub mod sctype;
+mod shared_str;
 pub mod struct_def;
 pub mod subst;
 pub mod sym;

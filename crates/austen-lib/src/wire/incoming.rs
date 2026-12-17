@@ -41,7 +41,7 @@ impl IncomingInfo {
                 .iter()
                 .map(|global| GlobalWire {
                     sym: SymWire {
-                        name: global.sym.name.clone(),
+                        name: global.sym.name.as_deref().map(str::to_owned),
                         num: global.sym.num,
                     },
                     address: global.address,
@@ -82,7 +82,7 @@ impl IncomingInfo {
                 .into_iter()
                 .map(|global| IncomingGlobal {
                     sym: Sym {
-                        name: global.sym.name,
+                        name: global.sym.name.map(Into::into),
                         num: global.sym.num,
                     },
                     address: global.address,

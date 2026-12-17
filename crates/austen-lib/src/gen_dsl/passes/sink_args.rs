@@ -9,7 +9,6 @@ use crate::gen_dsl::lang::logical_constraint::LogicalConstraint;
 use crate::gen_dsl::lang::subst::Substitution;
 use crate::gen_dsl::lang::sym::{Sym, SymGen, SymMap, SymSet};
 use crate::gen_dsl::passes::TransformError;
-use crate::gen_dsl::passes::prune_returns::render;
 use crate::gen_dsl::passes::reorder::{Stmt, rebuild, stmt_reads, stmts_of};
 use crate::gen_dsl::passes::tail::map_tail;
 use crate::gen_dsl::passes::{peel_scopes, wrap_scopes};
@@ -47,9 +46,8 @@ struct Site {
 }
 
 fn call_mentions(gt: &GenTerm, out: &mut SymMap<usize>) {
-    match &gt.term {
-        GenTermKind::Arbitrary | GenTermKind::Return(_) => {}
-        GenTermKind::Call { args, .. } => {
+    for node in gt.pre_order() {
+        if let GenTermKind::Call { args, .. } = &node.term {
             let mut seen = SymSet::new();
             for arg in args {
                 seen.extend(arg.free_vars());
@@ -58,18 +56,6 @@ fn call_mentions(gt: &GenTerm, out: &mut SymMap<usize>) {
                 *out.entry(sym).or_insert(0) += 1;
             }
         }
-        GenTermKind::Asgn { rest, .. }
-        | GenTermKind::WriteChoice { rest, .. }
-        | GenTermKind::Assert { rest, .. } => call_mentions(rest, out),
-        GenTermKind::LetStar { value, rest, .. } => {
-            call_mentions(value, out);
-            call_mentions(rest, out);
-        }
-        GenTermKind::Ite { then_, else_, .. } => {
-            call_mentions(then_, out);
-            call_mentions(else_, out);
-        }
-        GenTermKind::Map { body, .. } | GenTermKind::Scope { body, .. } => call_mentions(body, out),
     }
 }
 
@@ -88,7 +74,7 @@ fn record_members(callee: &GenDef, sunk: &[Vec<usize>]) -> Vec<(Id, BaseType)> {
         .iter()
         .map(|group| {
             let (formal, bt) = &callee.iargs[group[0]];
-            (Id(render(formal)), bt.clone())
+            (Id::of_sym(formal), bt.clone())
         })
         .collect();
     if returns_value(callee) {
@@ -126,9 +112,9 @@ impl Planner {
         let params: Vec<String> = key
             .sunk
             .iter()
-            .map(|group| render(&callee.iargs[group[0]].0))
+            .map(|group| callee.iargs[group[0]].0.pp_string())
             .collect();
-        let name = syms.fresh(&format!("{}_{}", render(&callee.name), params.join("_")));
+        let name = syms.fresh(&format!("{}_{}", callee.name.pp_string(), params.join("_")));
         let oarg = BaseType::Record(record_members(callee, &key.sunk));
         self.planned.push(Planned {
             key,
@@ -285,9 +271,9 @@ impl Planner {
             .collect();
         let params: Vec<String> = sunk
             .iter()
-            .map(|group| render(&callee.iargs[group[0]].0))
+            .map(|group| callee.iargs[group[0]].0.pp_string())
             .collect();
-        let with = syms.fresh(&format!("{}_with_{}", render(&var), params.join("_")));
+        let with = syms.fresh(&format!("{}_with_{}", var.pp_string(), params.join("_")));
         let members = record_members(&callee, &sunk);
 
         let binders: BTreeSet<usize> = site.groups.iter().map(|(_, b, _)| *b).collect();

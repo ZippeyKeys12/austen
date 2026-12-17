@@ -2,8 +2,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+mod decline;
+pub use decline::{CertainDeclines, Unsupported};
 mod defaults;
 pub use defaults::{DefaultChoice, DefaultChoices, DefaultError, DefaultTypes, DefaultTypesError};
+mod lazy;
+pub use lazy::LazyEvaluator;
 
 use num_bigint::BigInt;
 
@@ -262,9 +266,20 @@ impl<'a> Evaluator<'a> {
         range: std::ops::Range<i128>,
         env: &SymMap<Value>,
     ) -> Option<bool> {
+        self.eval_forall_over(var, Some(permission), body, range, env)
+    }
+
+    pub(in crate::gen_dsl) fn eval_forall_over(
+        &self,
+        var: &(Sym, BaseType),
+        permission: Option<&IndexTerm>,
+        body: &IndexTerm,
+        range: std::ops::Range<i128>,
+        env: &SymMap<Value>,
+    ) -> Option<bool> {
         let env = Bindings::root(env);
         resolve_calls(self, |context| {
-            bounded_forall(var, Some(permission), body, range.clone(), &env, context, 0)
+            bounded_forall(var, permission, body, range.clone(), &env, context, 0)
         })
     }
 }
@@ -429,7 +444,9 @@ fn eval_at(it: &IndexTerm, env: &Bindings, ctx: EvalContext<'_>, depth: usize) -
         Term::ArrayShift { base, ct, index } => {
             let (addr, origin) = pointer_at(base, env, ctx, deeper)?;
             let size = ct.byte_size_in(ctx.declarations.structs())?;
-            let index = as_u64(eval_at(index, env, ctx, deeper)?.as_scalar()?)?;
+            let index = eval_at(index, env, ctx, deeper)?
+                .as_scalar()?
+                .as_uintptr()?;
             Some(pointer(addr.wrapping_add(size.wrapping_mul(index)), origin))
         }
         Term::Representable(ct, about) => {
@@ -745,10 +762,6 @@ fn pointer(addr: u64, origin: PointerOrigin) -> Value {
     Value::Scalar(Scalar::Pointer { addr, origin })
 }
 
-fn as_u64(v: Scalar) -> Option<u64> {
-    u64::try_from(&to_unsigned(64, v.as_integer()?)?).ok()
-}
-
 fn num_at(n: i128, bt: &BaseType) -> Option<Scalar> {
     match bt {
         BaseType::Bits(sign, width) => Scalar::bits(*sign, *width, n),
@@ -765,12 +778,12 @@ fn offset_of(ctx: GenDeclarations<'_>, tag: &Sym, member: &Id) -> Option<u64> {
 
 fn eval_cast(target: &BaseType, v: Scalar) -> Option<Scalar> {
     match (v, target) {
-        (v @ Scalar::Int(_), BaseType::Integer) => Some(v),
-        (Scalar::Bits(_, _, n), BaseType::Integer) => Some(Scalar::Int(n)),
+        (Scalar::Int(n) | Scalar::Bits(_, _, n), BaseType::Integer) => Some(Scalar::Int(n)),
         (Scalar::Int(n) | Scalar::Bits(_, _, n), BaseType::Bits(sign, width)) => {
             Scalar::bits(*sign, *width, n)
         }
         (v @ Scalar::Pointer { .. }, BaseType::Loc(_)) => Some(v),
+        (Scalar::Pointer { addr, .. }, BaseType::Integer) => Some(Scalar::Int(addr.into())),
         (Scalar::Pointer { addr, .. }, BaseType::Bits(s, w)) => Scalar::bits(*s, *w, addr),
         (Scalar::Bits(_, _, n), BaseType::Loc(_)) => {
             let addr = u64::try_from(Scalar::bits(Sign::Unsigned, 64, n)?.as_integer()?).ok()?;
@@ -891,35 +904,15 @@ fn eval_strict_binop(op: BinOp, a: Scalar, b: Scalar) -> Option<Scalar> {
 
 fn int_binop(op: BinOp, a: BigInt, b: BigInt) -> Option<BigInt> {
     use BinOp::*;
+    use num_traits::Euclid;
     let zero = num_bigint::Sign::NoSign;
     match op {
         Add => Some(a + b),
         Sub => Some(a - b),
         Mul => Some(a * b),
-        Div if b.sign() != zero => {
-            let quotient = &a / &b;
-            Some(if (a % &b).sign() == num_bigint::Sign::Minus {
-                quotient
-                    + if b.sign() == num_bigint::Sign::Minus {
-                        1
-                    } else {
-                        -1
-                    }
-            } else {
-                quotient
-            })
-        }
+        Div if b.sign() != zero => Some(a.div_euclid(&b)),
         Rem | Mod if b.sign() != zero => {
-            let remainder = a % &b;
-            let modulus = if remainder.sign() == num_bigint::Sign::Minus {
-                if b.sign() == num_bigint::Sign::Minus {
-                    remainder - &b
-                } else {
-                    remainder + &b
-                }
-            } else {
-                remainder
-            };
+            let modulus = a.rem_euclid(&b);
             Some(if op == Rem && b.sign() == num_bigint::Sign::Minus {
                 -modulus
             } else {
@@ -940,20 +933,12 @@ fn int_binop(op: BinOp, a: BigInt, b: BigInt) -> Option<BigInt> {
 
 fn bits_binop(op: BinOp, sign: Sign, width: u16, a: BigInt, b: BigInt) -> Option<Scalar> {
     use BinOp::*;
+    use num_integer::Integer;
     let bits = |v: BigInt| Scalar::bits(sign, width, v);
     match op {
         Div if b.sign() != num_bigint::Sign::NoSign => bits(a / b),
         Rem if b.sign() != num_bigint::Sign::NoSign => bits(a % b),
-        Mod if b.sign() != num_bigint::Sign::NoSign => {
-            let remainder = a % &b;
-            bits(
-                if remainder.sign() != num_bigint::Sign::NoSign && remainder.sign() != b.sign() {
-                    remainder + b
-                } else {
-                    remainder
-                },
-            )
-        }
+        Mod if b.sign() != num_bigint::Sign::NoSign => bits(a.mod_floor(&b)),
         Exp if b.sign() != num_bigint::Sign::Minus => {
             bits(a.modpow(&b, &(BigInt::from(1u8) << usize::from(width))))
         }

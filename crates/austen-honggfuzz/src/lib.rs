@@ -255,6 +255,7 @@ impl Fuzzer for Honggfuzz {
             transport: self.transport(),
             austen_coverage: false,
             blind: true,
+            exit_fast: true,
         }
     }
 
@@ -452,6 +453,9 @@ fn plan_for(transport: Transport, req: &RunRequest<'_>) -> RunPlan {
     ];
     if let Some(secs) = req.duration_secs {
         argv.extend(["--run_time".to_string(), secs.to_string()]);
+    }
+    if req.exit_fast {
+        argv.push("--exit_upon_crash".to_string());
     }
     argv.extend(["--".to_string(), req.harness.display().to_string()]);
 

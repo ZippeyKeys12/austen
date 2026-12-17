@@ -181,7 +181,7 @@ impl ValidationEvidence {
     }
 
     pub fn eligible(&self) -> bool {
-        if self.trust != crate::wire::Trust::Checked.name() {
+        if self.trust != crate::wire::Trust::Checked.token() {
             return false;
         }
         let ordinary = self.parse == ParseValidation::Passed
@@ -199,7 +199,7 @@ impl ValidationEvidence {
     }
 
     pub fn launch_eligible(&self) -> bool {
-        if self.trust != crate::wire::Trust::Checked.name() {
+        if self.trust != crate::wire::Trust::Checked.token() {
             return false;
         }
         match self.parse {

@@ -10,35 +10,53 @@ pub enum SingletonSearch {
     StopAtLet,
 }
 
-fn pins(side: &IndexTerm, x: &Sym) -> Option<BaseType> {
-    match &side.term {
-        Term::Sym(y) if y == x => Some(side.bt.clone()),
-        Term::Cast(_, inner) => match &inner.term {
-            Term::Sym(y) if y == x => Some(inner.bt.clone()),
-            _ => None,
-        },
-        _ => None,
+struct Pinning {
+    value: IndexTerm,
+    keep_constraint: bool,
+}
+
+fn reversible_cast(source: &BaseType, target: &BaseType) -> bool {
+    match (source, target) {
+        (BaseType::Bits(_, from), BaseType::Bits(_, to)) => *from > 0 && from <= to,
+        (BaseType::Bits(_, width), BaseType::Integer) => *width > 0,
+        (BaseType::Integer, BaseType::Integer) | (BaseType::Loc(_), BaseType::Loc(_)) => true,
+        _ => false,
     }
 }
 
-fn pinning_equality(lc: &LogicalConstraint, x: &Sym, vars: &SymSet) -> Option<IndexTerm> {
+pub(super) fn pinnable<'a>(side: &'a IndexTerm, other: &IndexTerm) -> Option<&'a IndexTerm> {
+    if side.bt != other.bt {
+        return None;
+    }
+    let node = match &side.term {
+        Term::Sym(_) => side,
+        Term::Cast(target, inner) if *target == side.bt && reversible_cast(&inner.bt, target) => {
+            inner
+        }
+        _ => return None,
+    };
+    node.as_sym().map(|_| node)
+}
+
+fn pinning_side(side: &IndexTerm, other: &IndexTerm, x: &Sym, vars: &SymSet) -> Option<Pinning> {
+    let node = pinnable(side, other)?;
+    if node.as_sym() != Some(x) {
+        return None;
+    }
+    other.free_vars().is_subset(vars).then(|| Pinning {
+        value: IndexTerm::cast(node.bt.clone(), other.clone()),
+        keep_constraint: matches!(side.term, Term::Cast(..)),
+    })
+}
+
+fn pinning_equality(lc: &LogicalConstraint, x: &Sym, vars: &SymSet) -> Option<Pinning> {
     let LogicalConstraint::T(it) = lc else {
         return None;
     };
     let Term::Binop(BinOp::Eq, lhs, rhs) = &it.term else {
         return None;
     };
-    if let Some(bt) = pins(lhs, x)
-        && rhs.free_vars().is_subset(vars)
-    {
-        return Some(IndexTerm::cast(bt, (**rhs).clone()));
-    }
-    if let Some(bt) = pins(rhs, x)
-        && lhs.free_vars().is_subset(vars)
-    {
-        return Some(IndexTerm::cast(bt, (**lhs).clone()));
-    }
-    None
+    pinning_side(lhs, rhs, x, vars).or_else(|| pinning_side(rhs, lhs, x, vars))
 }
 
 fn pinning_boolean(lc: &LogicalConstraint, x: &Sym) -> Option<IndexTerm> {
@@ -53,8 +71,13 @@ fn pinning_boolean(lc: &LogicalConstraint, x: &Sym) -> Option<IndexTerm> {
     pinned.then(|| IndexTerm::boolean(value))
 }
 
-fn pinning_constraint(lc: &LogicalConstraint, x: &Sym, vars: &SymSet) -> Option<IndexTerm> {
-    pinning_equality(lc, x, vars).or_else(|| pinning_boolean(lc, x))
+fn pinning_constraint(lc: &LogicalConstraint, x: &Sym, vars: &SymSet) -> Option<Pinning> {
+    pinning_equality(lc, x, vars).or_else(|| {
+        pinning_boolean(lc, x).map(|value| Pinning {
+            value,
+            keep_constraint: false,
+        })
+    })
 }
 
 fn find_constraint(
@@ -104,8 +127,13 @@ fn find_constraint(
             }
         },
         GenTermKind::Assert { constraint, rest } => {
-            if let Some(it) = pinning_constraint(&constraint, x, vars) {
-                return Ok((*rest, it));
+            if let Some(pin) = pinning_constraint(&constraint, x, vars) {
+                let rest = if pin.keep_constraint {
+                    GenTerm::assert(constraint, *rest)
+                } else {
+                    *rest
+                };
+                return Ok((rest, pin.value));
             }
             match find_constraint(vars, x, *rest, search) {
                 Ok((rest, it)) => Ok((GenTerm::assert(constraint, rest), it)),

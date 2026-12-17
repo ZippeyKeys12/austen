@@ -1,7 +1,7 @@
 use austen_lib::gen_dsl::choice::translate::{ConstraintError, check_constraint_with_evaluator};
 use austen_lib::gen_dsl::{
-    Env, EnvMark, Evaluator, GenModule, HeapMark, Incoming, IndexTerm, LogicalConstraint,
-    MarkedHeap, Region, Scalar, Sym, Value,
+    Env, EnvMark, Evaluator, GenModule, HeapMark, IndexTerm, LogicalConstraint, MarkedHeap, Scalar,
+    Sym, Value, WriteSpans,
 };
 
 use super::ResourceClaim;
@@ -66,6 +66,15 @@ impl SkewCheck {
         }
     }
 
+    pub(super) fn define(&mut self, sym: &Sym, term: &IndexTerm, evaluator: &Evaluator<'_>) {
+        if self.passed() {
+            match evaluator.eval(term, &self.env) {
+                Some(value) => self.env.insert(sym, value),
+                None => self.verdict = Precheck::Failed,
+            }
+        }
+    }
+
     pub(super) fn constraint_with_evaluator(
         &mut self,
         constraint: &LogicalConstraint,
@@ -96,11 +105,10 @@ impl SkewCheck {
     pub(super) fn resource_with_evaluator(
         &mut self,
         claim: &ResourceClaim,
-        _ctx: &GenModule,
-        incoming: &Incoming,
+        write_spans: &WriteSpans,
         evaluator: &Evaluator<'_>,
     ) {
-        if self.passed() && self.check_resource(claim, incoming, evaluator).is_none() {
+        if self.passed() && self.check_resource(claim, write_spans, evaluator).is_none() {
             self.verdict = Precheck::Failed;
         }
     }
@@ -108,7 +116,7 @@ impl SkewCheck {
     fn check_resource(
         &mut self,
         claim: &ResourceClaim,
-        incoming: &Incoming,
+        write_spans: &WriteSpans,
         evaluator: &Evaluator<'_>,
     ) -> Option<()> {
         if !evaluator.eval(&claim.active, &self.env)?.as_bool()? {
@@ -120,15 +128,10 @@ impl SkewCheck {
         };
         let first = address(&claim.first_addr)?;
         let last = address(&claim.last_addr)?;
-        if first == 0 || first > last {
-            return None;
-        }
-        if claim.tail_bytes == 0 {
+        let extent = write_spans.admit(first, last, claim.tail_bytes)?;
+        if extent.size == 0 {
             return Some(());
         }
-        let size = (last - first).checked_add(claim.tail_bytes)?;
-        let extent = Region { base: first, size };
-        incoming.grant_write(&extent)?;
         self.writes.mark(extent).ok()?;
         Some(())
     }

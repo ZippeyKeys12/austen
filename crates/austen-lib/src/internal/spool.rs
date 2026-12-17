@@ -95,7 +95,7 @@ impl Retention {
         let elapsed_ms: u64 = parts.next()?.strip_suffix("ms")?.parse().ok()?;
         let coverage = match parts.next()? {
             "none" => None,
-            token => Some(Provenance::parse(token)?),
+            token => Some(Provenance::from_token(token)?),
         };
         let mut killed = false;
         let mut pre_failed = false;

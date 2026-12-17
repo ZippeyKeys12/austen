@@ -4,10 +4,10 @@ use crate::gen_dsl::{
 
 use super::{
     ChoiceEffects, InlineMode, MAX_PUSH_GROWTH, PassOptions, PassProfile, SingletonSearch,
-    TransformError, annotate_pointees, apply_array_max_length, destruct_arbitrary,
+    TransformError, UnsupportedPath, annotate_pointees, apply_array_max_length, destruct_arbitrary,
     destruct_products, each_fusion, flip_ifs, heap_args, inline_gen, normalize_scopes, prune_args,
-    prune_returns, reify_tree, reorder, simplify_gen_with_push_budget, sink_args, size_generators,
-    specialize_guarded_choices, specialize_singleton, unfold,
+    prune_returns, prune_unsupported, reify_tree, reorder, simplify_gen_with_push_budget,
+    sink_args, size_generators, specialize_guarded_choices, specialize_singleton, unfold,
 };
 
 pub(in crate::gen_dsl) trait GeneratorPass {
@@ -26,6 +26,16 @@ pub(in crate::gen_dsl) trait GenModulePass {
         module: GenModule,
         syms: &mut SymGen,
     ) -> Result<GenModule, TransformError>;
+}
+
+impl<P: GenModulePass> GenModulePass for &mut P {
+    fn transform(
+        &mut self,
+        module: GenModule,
+        syms: &mut SymGen,
+    ) -> Result<GenModule, TransformError> {
+        (**self).transform(module, syms)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +81,20 @@ impl GeneratorPass for ReifyTreePass {
         syms: &mut SymGen,
     ) -> Result<GenTerm, TransformError> {
         Ok(reify_tree(body, syms, &mut SiteGen::new()))
+    }
+}
+
+pub(in crate::gen_dsl) struct EraseAsgnValuesPass;
+
+impl GeneratorPass for EraseAsgnValuesPass {
+    fn transform(
+        &mut self,
+        _def: &GenDef,
+        body: GenTerm,
+        _declarations: GenDeclarations<'_>,
+        _syms: &mut SymGen,
+    ) -> Result<GenTerm, TransformError> {
+        super::erase_asgn_values::erase_asgn_values(body)
     }
 }
 
@@ -269,6 +293,22 @@ impl GenModulePass for UnfoldPass {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(in crate::gen_dsl) struct PruneUnsupportedPass {
+    pub(in crate::gen_dsl) found: Vec<UnsupportedPath>,
+}
+
+impl GenModulePass for PruneUnsupportedPass {
+    fn transform(
+        &mut self,
+        mut module: GenModule,
+        _syms: &mut SymGen,
+    ) -> Result<GenModule, TransformError> {
+        self.found.extend(prune_unsupported(&mut module));
+        Ok(module)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(in crate::gen_dsl) struct SinkArgsPass;
 
@@ -329,10 +369,17 @@ impl GenModulePass for SimplifyGenPass {
     ) -> Result<GenModule, TransformError> {
         let effects = ChoiceEffects::analyze(&module.defs);
         let mut defs = std::mem::take(&mut module.defs);
+        let observed = tracing::enabled!(tracing::Level::DEBUG);
         for (_, def) in &mut defs {
-            let name = def.name.clone();
             let body = std::mem::replace(&mut def.body, GenTerm::return_(IndexTerm::unit()));
             let mut push_budget = if self.push { MAX_PUSH_GROWTH } else { 0 };
+            let mut log = |pass, iteration, changed| {
+                if changed {
+                    tracing::debug!(generator = ?def.name, which = self.stage, pass, iteration, "simplification rewrote");
+                } else {
+                    tracing::trace!(generator = ?def.name, which = self.stage, pass, iteration, "pass was identity");
+                }
+            };
             def.body = simplify_gen_with_push_budget(
                 body,
                 &module,
@@ -341,13 +388,7 @@ impl GenModulePass for SimplifyGenPass {
                 self.options,
                 &effects,
                 &mut push_budget,
-                &mut |pass, iteration, changed| {
-                    if changed {
-                        tracing::debug!(generator = ?name, which = self.stage, pass, iteration, "simplification rewrote");
-                    } else {
-                        tracing::trace!(generator = ?name, which = self.stage, pass, iteration, "pass was identity");
-                    }
-                },
+                observed.then_some(&mut log),
             );
         }
         module.defs = defs;

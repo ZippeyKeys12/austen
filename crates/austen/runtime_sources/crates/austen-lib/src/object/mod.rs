@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub mod prepare;
 
+use object::archive::{AIX_BIG_MAGIC, MAGIC as AR_MAGIC, THIN_MAGIC as THIN_AR_MAGIC};
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, FatArch32, FatArch64, MachOFatFile};
 use object::{
@@ -913,7 +914,9 @@ fn unreadable_in(source: &Path) -> impl Fn(object::Error) -> ProbeError + Copy +
 }
 
 fn is_archive(data: &[u8]) -> bool {
-    data.starts_with(AR_MAGIC) || data.starts_with(THIN_AR_MAGIC)
+    data.starts_with(&AR_MAGIC)
+        || data.starts_with(&THIN_AR_MAGIC)
+        || data.starts_with(&AIX_BIG_MAGIC)
 }
 
 fn each_member<T>(
@@ -1046,9 +1049,6 @@ fn archive_text_definitions_bytes(
         }),
     }
 }
-
-const AR_MAGIC: &[u8] = b"!<arch>\n";
-const THIN_AR_MAGIC: &[u8] = b"!<thin>\n";
 
 pub fn is_thin_archive(target: &Path) -> Result<bool, ProbeError> {
     use std::io::Read;

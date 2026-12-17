@@ -13,6 +13,8 @@ pub trait SizeSelector {
     fn select(&mut self, rng: &mut dyn Rng) -> TestCaseSize;
 
     fn observe(&mut self, _outcome: SizeOutcome) {}
+
+    fn reset(&mut self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,21 +88,17 @@ impl FunctionSelector for RoundRobinFunctionSelector {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum FunctionSelectorKind {
-    #[default]
-    Random,
-    RoundRobin,
+stable_tokens! {
+    #[derive(Default)]
+    pub enum FunctionSelectorKind {
+        #[default]
+        Random => "random",
+        RoundRobin => "round-robin",
+    }
+    no serde;
 }
 
 impl FunctionSelectorKind {
-    pub const fn token(self) -> &'static str {
-        match self {
-            FunctionSelectorKind::Random => "random",
-            FunctionSelectorKind::RoundRobin => "round-robin",
-        }
-    }
-
     pub fn open(self) -> Box<dyn FunctionSelector> {
         match self {
             FunctionSelectorKind::Random => Box::new(RandomFunctionSelector),
@@ -109,23 +107,18 @@ impl FunctionSelectorKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum SizeSelectorKind {
-    #[default]
-    Uniform,
-    QuickCheck,
-    Constant,
+stable_tokens! {
+    #[derive(Default)]
+    pub enum SizeSelectorKind {
+        #[default]
+        Uniform => "uniform",
+        QuickCheck => "quickcheck",
+        Constant => "constant",
+    }
+    no serde;
 }
 
 impl SizeSelectorKind {
-    pub const fn token(self) -> &'static str {
-        match self {
-            SizeSelectorKind::Uniform => "uniform",
-            SizeSelectorKind::QuickCheck => "quickcheck",
-            SizeSelectorKind::Constant => "constant",
-        }
-    }
-
     pub fn open(self, max: TestCaseSize) -> Box<dyn SizeSelector> {
         match self {
             SizeSelectorKind::Uniform => Box::new(UniformSizeSelector::new(max)),
@@ -199,6 +192,11 @@ impl SizeSelector for QuickCheckSizeSelector {
                 self.recent_discards = self.recent_discards.saturating_add(1);
             }
         }
+    }
+
+    fn reset(&mut self) {
+        self.successes = 0;
+        self.recent_discards = 0;
     }
 }
 

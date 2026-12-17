@@ -2,48 +2,25 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumIter)]
-pub enum Phase {
-    Runtime,
-    Shim,
-    CompileTarget,
-    CompileHarness,
-    Convert,
-    Spawn,
-    Campaign,
-    ValidateSeeds,
-    ImportFindings,
-    Coverage,
-    MinimizeSuite,
-    Shrink,
-    ReminimizeSuite,
-}
-
-impl serde::Serialize for Phase {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.token())
+stable_tokens! {
+    pub enum Phase {
+        Runtime => "runtime",
+        Shim => "shim",
+        CompileTarget => "compile-target",
+        CompileHarness => "compile-harness",
+        Convert => "convert",
+        Spawn => "spawn",
+        Campaign => "campaign",
+        ValidateSeeds => "validate-seeds",
+        ImportFindings => "import-findings",
+        Coverage => "coverage",
+        MinimizeSuite => "minimize-suite",
+        Shrink => "shrink",
+        ReminimizeSuite => "reminimize-suite",
     }
 }
 
 impl Phase {
-    pub fn token(self) -> &'static str {
-        match self {
-            Phase::Runtime => "runtime",
-            Phase::Shim => "shim",
-            Phase::CompileTarget => "compile-target",
-            Phase::CompileHarness => "compile-harness",
-            Phase::Convert => "convert",
-            Phase::Spawn => "spawn",
-            Phase::Campaign => "campaign",
-            Phase::ValidateSeeds => "validate-seeds",
-            Phase::ImportFindings => "import-findings",
-            Phase::Coverage => "coverage",
-            Phase::MinimizeSuite => "minimize-suite",
-            Phase::Shrink => "shrink",
-            Phase::ReminimizeSuite => "reminimize-suite",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Phase::Runtime => "locating the runtime",
@@ -63,50 +40,37 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumIter)]
-pub enum SuitePass {
-    Initial,
-    Final,
-}
-
-impl SuitePass {
-    pub const fn token(self) -> &'static str {
-        match self {
-            SuitePass::Initial => "initial",
-            SuitePass::Final => "final",
-        }
+stable_tokens! {
+    pub enum SuitePass {
+        Initial => "initial",
+        Final => "final",
     }
 }
 
-impl Serialize for SuitePass {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.token())
+stable_tokens! {
+    pub enum RunMode {
+        Campaign => "campaign",
+        Replay => "replay",
+        SingleInput => "single-input",
+        Build => "build",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RunMode {
-    Campaign,
-    Replay,
-    SingleInput,
-    Build,
+stable_tokens! {
+    pub enum Outcome {
+        Completed => "completed",
+        Failed => "failed",
+        Interrupted => "interrupted",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Outcome {
-    Completed,
-    Failed,
-    Interrupted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CampaignKind {
-    #[default]
-    Internal,
-    External,
+stable_tokens! {
+    #[derive(Default)]
+    pub enum CampaignKind {
+        #[default]
+        Internal => "internal",
+        External => "external",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -127,6 +91,7 @@ pub struct CampaignSnapshot {
     pub kind: CampaignKind,
     pub elapsed: Duration,
     pub budget: Option<Duration>,
+    pub function_progress: Option<FunctionProgress>,
 
     pub inputs: Option<u64>,
     pub rejected: Option<u64>,
@@ -141,6 +106,14 @@ pub struct CampaignSnapshot {
     pub execs_per_sec: Option<f64>,
 
     pub crashes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FunctionProgress {
+    pub index: usize,
+    pub count: usize,
+    pub elapsed: Duration,
+    pub budget: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -261,6 +234,26 @@ pub enum Warning {
         pre_unsupported: u64,
         post_unsupported: u64,
     },
+    UnsupportedBranchPruned {
+        generator: String,
+        condition: String,
+        when: bool,
+        blocked_in: String,
+        site: &'static str,
+        unsupported: &'static str,
+        detail: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        error: bool,
+    },
+    UnsupportedGenerator {
+        function: String,
+        blocked_in: String,
+        site: &'static str,
+        unsupported: &'static str,
+        detail: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        error: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -287,6 +280,10 @@ pub enum RunEvent {
     PhaseFinished {
         phase: Phase,
         elapsed: Duration,
+    },
+
+    StderrInherited {
+        active: bool,
     },
 
     StageStarted {

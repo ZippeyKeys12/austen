@@ -24,7 +24,7 @@ pub use harness::{
 };
 pub use heap::{
     ALLOW_UNSTABLE_ADDRESSES_ENV, DEFAULT_HEAP_BASE, DEFAULT_HEAP_BYTES, HEAP_BASE_ENV,
-    HEAP_BYTES_ENV, HeapBase, is_default_base, unstable_addresses_token,
+    HEAP_BYTES_ENV, HeapBase, heap_bytes, is_default_base, unstable_addresses_token,
 };
 pub use incoming::{
     INCOMING_ENV, INCOMING_VERSION, IncomingGlobal, IncomingInfo, IncomingParseError,

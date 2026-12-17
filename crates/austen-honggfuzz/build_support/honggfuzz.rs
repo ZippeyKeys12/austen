@@ -1,9 +1,11 @@
 use std::{
     env, fs,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::Hasher,
     path::{Path, PathBuf},
     process::Command,
 };
+
+use fnv::FnvHasher;
 
 use super::{environment::NATIVE_TOOLCHAIN, install, native_make, run};
 
@@ -72,18 +74,32 @@ pub(super) fn build(out_dir: &Path) {
 }
 
 fn build_dir(out_dir: &Path, source: &Path) -> PathBuf {
-    let mut key = DefaultHasher::new();
-    source
-        .canonicalize()
-        .unwrap_or_else(|_| source.to_path_buf())
-        .hash(&mut key);
-    HONGGFUZZ_REV.hash(&mut key);
+    let mut key = FnvHasher::default();
+    let mut field = |bytes: &[u8]| {
+        key.write(&(bytes.len() as u64).to_le_bytes());
+        key.write(bytes);
+    };
+    field(
+        source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf())
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    field(HONGGFUZZ_REV.as_bytes());
     let makefile = source.join("Makefile");
-    fs::read(&makefile)
-        .unwrap_or_else(|e| panic!("read {}: {e}\n{REMEDY}", makefile.display()))
-        .hash(&mut key);
+    field(
+        &fs::read(&makefile)
+            .unwrap_or_else(|e| panic!("read {}: {e}\n{REMEDY}", makefile.display())),
+    );
     for name in NATIVE_TOOLCHAIN {
-        env::var_os(name).hash(&mut key);
+        match env::var_os(name) {
+            Some(value) => {
+                field(&[1]);
+                field(value.as_encoded_bytes());
+            }
+            None => field(&[0]),
+        }
     }
     out_dir.join(format!("honggfuzz-build-{:016x}", key.finish()))
 }

@@ -7,37 +7,16 @@ use crate::gen_dsl::lang::sym::{Sym, SymGen, SymMap, SymSet};
 use crate::gen_dsl::passes::TransformError;
 use crate::gen_dsl::passes::prune_call_graph::prune_call_graph;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InlineMode {
-    #[default]
-    Nothing,
-    NonRecursive,
-    SemiRecursive,
-    Everything,
-}
-
-impl InlineMode {
-    pub const SPELLINGS: &'static [(&'static str, InlineMode)] = &[
-        ("nothing", InlineMode::Nothing),
-        ("nonrec", InlineMode::NonRecursive),
-        ("semirec", InlineMode::SemiRecursive),
-        ("everything", InlineMode::Everything),
-    ];
-
-    pub fn from_token(token: &str) -> Option<InlineMode> {
-        Self::SPELLINGS
-            .iter()
-            .find(|(name, _)| *name == token)
-            .map(|(_, mode)| *mode)
+stable_tokens! {
+    #[derive(Default)]
+    pub enum InlineMode {
+        #[default]
+        Nothing => "nothing",
+        NonRecursive => "nonrec",
+        SemiRecursive => "semirec",
+        Everything => "everything",
     }
-
-    pub fn as_str(self) -> &'static str {
-        Self::SPELLINGS
-            .iter()
-            .find(|(_, mode)| *mode == self)
-            .map(|(name, _)| *name)
-            .expect("SPELLINGS carries every InlineMode")
-    }
+    no serde;
 }
 
 pub fn inline_gen(
@@ -328,25 +307,11 @@ fn inline_recursive(defs: &mut [(Sym, GenDef)], syms: &mut SymGen) -> Result<(),
 }
 
 fn call_counts(term: &GenTerm) -> SymMap<usize> {
-    fn go(term: &GenTerm, acc: &mut SymMap<usize>) {
-        match &term.term {
-            GenTermKind::Arbitrary | GenTermKind::Return(_) => {}
-            GenTermKind::Call { fsym, .. } => *acc.entry(fsym.clone()).or_insert(0) += 1,
-            GenTermKind::Asgn { rest, .. }
-            | GenTermKind::WriteChoice { rest, .. }
-            | GenTermKind::Assert { rest, .. } => go(rest, acc),
-            GenTermKind::LetStar { value, rest, .. } => {
-                go(value, acc);
-                go(rest, acc);
-            }
-            GenTermKind::Ite { then_, else_, .. } => {
-                go(then_, acc);
-                go(else_, acc);
-            }
-            GenTermKind::Map { body, .. } | GenTermKind::Scope { body, .. } => go(body, acc),
+    let mut acc = SymMap::new();
+    for node in term.pre_order() {
+        if let GenTermKind::Call { fsym, .. } = &node.term {
+            *acc.entry(fsym.clone()).or_insert(0) += 1;
         }
     }
-    let mut acc = SymMap::new();
-    go(term, &mut acc);
     acc
 }

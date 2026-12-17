@@ -1,5 +1,6 @@
 use std::fmt;
 
+use austen_lib::spec::take_authority::{Concrete, extent_fits};
 use austen_lib::spec::{DefaultChoices, PointerOrigin, Sym, SymMap, Value};
 
 unsafe extern "C" {
@@ -148,7 +149,7 @@ impl MemoryRegion {
         let Some(outer_end) = self.end() else {
             return false;
         };
-        addr >= self.base && end <= outer_end
+        extent_fits(&Concrete, addr, end, self.base, outer_end)
     }
 
     pub fn tracked(&self) -> TrackedObject {

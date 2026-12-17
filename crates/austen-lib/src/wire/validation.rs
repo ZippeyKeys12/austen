@@ -191,7 +191,7 @@ pub fn validate_candidates<'a>(
     remove_mode_vars(&mut command)
         .env_remove(ORACLE_STATUS_ENV)
         .env(VALIDATE_ENV, "1")
-        .env(TRUST_ENV, Trust::Checked.name())
+        .env(TRUST_ENV, Trust::Checked.token())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -278,7 +278,7 @@ pub fn validate_candidates<'a>(
                 observed: observation.input_bytes,
             });
         }
-        if observation.trust != Trust::Checked.name() {
+        if observation.trust != Trust::Checked.token() {
             return Err(ValidationRunError::Trust { at });
         }
     }

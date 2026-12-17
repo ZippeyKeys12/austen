@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::gen_dsl::{GenModule, Sym, json};
-use crate::spec::{SpecModule, validate_function_table};
+use crate::spec::{FunctionSelectionError, SpecModule, validate_function_table};
 use crate::{CustomProducer, ProductionModules, ProtectedPath};
 
 type RawObject = BTreeMap<String, Box<serde_json::value::RawValue>>;
@@ -59,6 +59,8 @@ pub enum GeneratorSourceError {
     },
     #[error("specification {path} has no function named {function:?}")]
     UnknownFunction { path: PathBuf, function: String },
+    #[error("invalid function selection {selection:?}: entry {position} is empty")]
+    InvalidFunctionSelection { selection: String, position: usize },
     #[error(
         "loaded generator sources for {loaded_spec} (function {loaded_function:?}) cannot be used for {requested_spec} (function {requested_function:?})"
     )]
@@ -87,6 +89,24 @@ pub enum GeneratorSourceError {
     },
 }
 
+impl GeneratorSourceError {
+    pub(super) fn selection(path: &Path, error: FunctionSelectionError<'_>) -> Self {
+        match error {
+            FunctionSelectionError::EmptyEntry {
+                selection,
+                position,
+            } => Self::InvalidFunctionSelection {
+                selection: selection.to_owned(),
+                position,
+            },
+            FunctionSelectionError::UnknownFunction { name } => Self::UnknownFunction {
+                path: path.to_owned(),
+                function: name.to_owned(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LoadedModule {
     path: PathBuf,
@@ -107,13 +127,19 @@ pub struct LoadedGeneratorSources {
     spec_text: String,
     spec: SpecModule,
     function: Option<String>,
+    selected_ids: Vec<usize>,
     modules: Vec<LoadedModule>,
     entries: Vec<SelectedEntry>,
+    custom_loaded: bool,
     source_paths: Vec<PathBuf>,
 }
 
 impl LoadedGeneratorSources {
     pub fn load(spec: &Path, function: Option<&str>) -> Result<Self, GeneratorSourceError> {
+        Self::load_spec(spec, function)?.load_custom_generators()
+    }
+
+    pub fn load_spec(spec: &Path, function: Option<&str>) -> Result<Self, GeneratorSourceError> {
         let spec_path = std::path::absolute(spec).map_err(|source| GeneratorSourceError::Read {
             path: spec.to_owned(),
             source,
@@ -128,30 +154,35 @@ impl LoadedGeneratorSources {
             path: spec_path.clone(),
             source: Box::new(source),
         })?;
-        if let Some(name) = function
-            && spec.function(name).is_none()
-        {
-            return Err(GeneratorSourceError::UnknownFunction {
-                path: spec_path,
-                function: name.to_owned(),
-            });
-        }
-        let mut loaded = Self {
+        let selected_ids = spec
+            .selected_function_ids(function)
+            .map_err(|error| GeneratorSourceError::selection(&spec_path, error))?;
+        let function = function.map(|_| spec.function_selection_spelling(&selected_ids));
+        Ok(Self {
             spec_path,
             spec_text,
             spec,
-            function: function.map(str::to_owned),
+            function,
+            selected_ids,
             modules: Vec::new(),
             entries: Vec::new(),
+            custom_loaded: false,
             source_paths: Vec::new(),
-        };
+        })
+    }
+
+    pub fn load_custom_generators(mut self) -> Result<Self, GeneratorSourceError> {
+        if self.custom_loaded {
+            return Ok(self);
+        }
+        let loaded = &mut self;
         let mut files = BTreeMap::new();
         let directory = loaded
             .spec_path
             .parent()
             .expect("absolute spec has a parent");
         for (target_id, target) in loaded.spec.functions.iter().enumerate() {
-            if function.is_some_and(|selected| selected != target.name) {
+            if !loaded.selected_ids.contains(&target_id) {
                 continue;
             }
             let Some(source) = &target.generator else {
@@ -212,7 +243,25 @@ impl LoadedGeneratorSources {
                 entry: definition.name.clone(),
             });
         }
-        Ok(loaded)
+        self.custom_loaded = true;
+        Ok(self)
+    }
+
+    pub(super) fn custom_generators_loaded(&self) -> bool {
+        self.custom_loaded
+    }
+
+    pub fn function_selection(&self) -> Option<&str> {
+        self.function.as_deref()
+    }
+
+    pub fn spec(&self) -> &SpecModule {
+        &self.spec
+    }
+
+    pub fn selected_function_count(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.selected_ids.len())
+            .expect("load_spec validated a nonempty selection")
     }
 
     pub fn spec_text(&self) -> &str {
@@ -229,7 +278,10 @@ impl LoadedGeneratorSources {
                 path: spec.to_owned(),
                 source,
             })?;
-        if self.spec_path != requested_spec || self.function.as_deref() != function {
+        let requested_function = self.spec.canonical_function_selection(function);
+        if self.spec_path != requested_spec
+            || requested_function.as_ref().ok() != Some(&self.function)
+        {
             return Err(GeneratorSourceError::Context {
                 loaded_spec: self.spec_path.clone(),
                 loaded_function: self.function.clone(),

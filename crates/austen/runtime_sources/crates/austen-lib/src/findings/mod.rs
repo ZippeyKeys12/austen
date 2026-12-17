@@ -57,47 +57,29 @@ impl FindingsError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::EnumIter)]
-pub enum Verdict {
-    Crash,
-    Survived,
-    NotDispatched,
-    NoSuchFunction,
-    Timeout,
-    HarnessError,
-}
-
-impl Verdict {
-    pub fn token(self) -> &'static str {
-        match self {
-            Verdict::Crash => "crash",
-            Verdict::Survived => "survived",
-            Verdict::NotDispatched => "not-dispatched",
-            Verdict::NoSuchFunction => "no-such-function",
-            Verdict::Timeout => "timeout",
-            Verdict::HarnessError => "harness-error",
-        }
+stable_tokens! {
+    pub enum Verdict {
+        Crash => "crash",
+        Survived => "survived",
+        NotDispatched => "not-dispatched",
+        NoSuchFunction => "no-such-function",
+        Timeout => "timeout",
+        HarnessError => "harness-error",
     }
+    no serde;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumIter)]
-pub enum ArtifactOutcome {
-    PreconditionFailing,
-    Passing,
-    Crash,
-    PostconditionFailing,
+stable_tokens! {
+    pub enum ArtifactOutcome {
+        PreconditionFailing => "precondition-failing",
+        Passing => "passing",
+        Crash => "crash",
+        PostconditionFailing => "postcondition-failing",
+    }
+    no serde;
 }
 
 impl ArtifactOutcome {
-    pub const fn token(self) -> &'static str {
-        match self {
-            ArtifactOutcome::PreconditionFailing => "precondition-failing",
-            ArtifactOutcome::Passing => "passing",
-            ArtifactOutcome::Crash => "crash",
-            ArtifactOutcome::PostconditionFailing => "postcondition-failing",
-        }
-    }
-
     pub fn classify(evidence: &ValidationEvidence, measured: &Measured) -> Option<ArtifactOutcome> {
         if !evidence.eligible() {
             return None;

@@ -106,8 +106,8 @@ pub fn normalise_to_range(sign: Sign, width: u16, v: i128) -> Option<i128> {
 
 pub fn bits_residue(width: u16, n: &num_bigint::BigInt) -> num_bigint::BigInt {
     use num_bigint::BigInt;
-    let modulus = BigInt::from(1) << width;
-    ((n % &modulus) + &modulus) % &modulus
+    use num_integer::Integer;
+    n.mod_floor(&(BigInt::from(1) << width))
 }
 
 pub fn normalise_to_range_big(

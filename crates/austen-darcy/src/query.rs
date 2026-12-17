@@ -1,12 +1,19 @@
-use austen_lib::gen_dsl::{BaseType, Const, GenModule, Incoming, IndexTerm, Region, SymMap, Term};
+use austen_lib::gen_dsl::{
+    AddressLogic, BaseType, Const, GenModule, Incoming, IndexTerm, Region, Sym, SymMap, Term,
+    WriteSpans,
+};
 use num_bigint::BigInt;
+use std::collections::{BTreeSet, HashMap};
+use z3::DeclKind;
 use z3::ast::{Ast, BV, Bool, forall_const};
 
-use crate::path::{DrawVar, SymbolicPath};
+use crate::path::{DrawVar, PathFact, SymbolicPath};
 use crate::smt::{
     ConstraintSolver, Env, MaxSatEngine, ModelValue, PointerEncoding, Program, SmtError,
     SolveStatus, SolverConfig, Translator,
 };
+
+mod reduce;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -47,9 +54,9 @@ struct SolverDraws {
 fn solver_draws(gathered: &SymbolicPath) -> SolverDraws {
     let mut wanted = SymMap::new();
     for variables in gathered
-        .constraints
+        .facts
         .iter()
-        .map(|c| c.free_vars_bts())
+        .map(PathFact::free_vars_bts)
         .chain(gathered.pins.iter().map(|p| p.free_vars_bts()))
         .chain(gathered.resources.iter().flat_map(|r| {
             [
@@ -60,6 +67,11 @@ fn solver_draws(gathered: &SymbolicPath) -> SolverDraws {
         }))
     {
         wanted.extend(variables);
+    }
+    for fact in &gathered.facts {
+        if let PathFact::Let { sym, .. } = fact {
+            wanted.remove(sym);
+        }
     }
     let mut retained = Vec::with_capacity(gathered.draws.len());
     for draw in &gathered.draws {
@@ -94,7 +106,7 @@ pub(crate) fn solve_with_site(
     solve_with_engine(
         gathered,
         gen_module,
-        incoming,
+        &WriteSpans::new(incoming),
         config,
         MaxSatEngine::MaxRes,
         site,
@@ -104,18 +116,18 @@ pub(crate) fn solve_with_site(
 pub(crate) fn solve_with_engine(
     gathered: &SymbolicPath,
     gen_module: &GenModule,
-    incoming: &Incoming,
+    write_spans: &WriteSpans,
     config: &SolverConfig,
     engine: MaxSatEngine,
     site: &mut Option<austen_lib::gen_dsl::SiteId>,
 ) -> Result<Outcome, SmtError> {
-    config.scope(|| solve_in_context(gathered, gen_module, incoming, config, engine, site))
+    config.scope(|| solve_in_context(gathered, gen_module, write_spans, config, engine, site))
 }
 
 fn solve_in_context(
     gathered: &SymbolicPath,
     gen_module: &GenModule,
-    incoming: &Incoming,
+    write_spans: &WriteSpans,
     config: &SolverConfig,
     engine: MaxSatEngine,
     site: &mut Option<austen_lib::gen_dsl::SiteId>,
@@ -125,7 +137,8 @@ fn solve_in_context(
             .and_functions(&gen_module.functions)
             .and_datatypes(&gen_module.datatypes),
         PointerEncoding::Address,
-    );
+    )
+    .with_finite_integer_lowering(gathered.instantiated_quantifier);
     for ty in gathered.default_types(gen_module) {
         tr.input_default(&ty)?;
     }
@@ -143,12 +156,9 @@ fn solve_in_context(
                 .flatten()
                 .or_else(|| {
                     gathered
-                        .constraints
-                        .iter()
-                        .position(|constraint| constraint.free_vars_bts().contains_key(sym))
-                        .and_then(|i| gathered.sites.constraints.get(i))
-                        .cloned()
-                        .flatten()
+                        .sited_facts()
+                        .find(|(fact, _)| fact.free_vars_bts().contains_key(sym))
+                        .and_then(|(_, site)| site.cloned())
                 })
                 .or_else(|| {
                     gathered
@@ -175,21 +185,49 @@ fn solve_in_context(
         })?;
         vars.insert(sym.clone(), declared);
     }
-    let env = Env::Root(&vars);
-
     let solver = ConstraintSolver::with_skews_and_engine(config, engine);
+    let mut reducer = (!gen_module.functions.is_empty()).then(|| reduce::Reducer::new(gen_module));
 
-    for (i, c) in gathered.constraints.iter().enumerate() {
-        *site = gathered.sites.constraints.get(i).cloned().flatten();
-        let f = tr.constraint(&env, c)?;
-        assert_hard(&tr, &solver, &f);
+    let mut bound: BTreeSet<&Sym> = gathered.draws.iter().map(|draw| &draw.sym).collect();
+    for (fact, fact_site) in gathered.sited_facts() {
+        *site = fact_site.cloned();
+        let env = Env::Root(&vars);
+        match fact {
+            PathFact::Definition { sym, value: source } => {
+                let value = match &mut reducer {
+                    Some(reducer) => reducer.translate_term(&mut tr, &env, source)?,
+                    None => tr.term(&env, source)?,
+                };
+                let name = &vars[sym];
+                assert_hard(&tr, &solver, &name.equality(&value)?);
+                if name.bt() == value.bt() && bound.insert(sym) {
+                    if let Some(reducer) = &mut reducer {
+                        reducer.bind_definition(sym, source);
+                    }
+                    vars.insert(sym.clone(), value);
+                }
+            }
+            PathFact::Let { sym, value } => {
+                let value = tr.term(&env, value)?;
+                vars.insert(sym.clone(), value);
+            }
+            PathFact::Assertion(c) => {
+                let f = match &mut reducer {
+                    Some(reducer) => reducer.translate_constraint(&mut tr, &env, c)?,
+                    None => tr.constraint(&env, c)?,
+                };
+                assert_hard(&tr, &solver, &f);
+            }
+        }
     }
+    let env = Env::Root(&vars);
+    drop(reducer);
     for (i, p) in gathered.pins.iter().enumerate() {
         *site = gathered.sites.pins.get(i).cloned().flatten();
         let f = tr.boolean(&env, p)?;
         assert_hard(&tr, &solver, &f);
     }
-    assert_resources(&mut tr, &env, &solver, gathered, incoming, site)?;
+    assert_resources(&mut tr, &env, &solver, gathered, write_spans, site)?;
 
     for (i, v) in solver_owned(gathered, &retained) {
         *site = gathered.sites.draws.get(i).cloned().flatten();
@@ -234,70 +272,101 @@ fn assert_hard(tr: &Translator<'_>, solver: &ConstraintSolver, fact: &Bool) {
     }
 }
 
+struct Addresses;
+
+impl AddressLogic for Addresses {
+    type Addr = BV;
+    type Bool = Bool;
+
+    fn add(&self, addr: &BV, bytes: u64) -> BV {
+        addr.bvadd(BV::from_u64(bytes, 64))
+    }
+    fn known_distance(&self, from: &BV, to: &BV) -> Option<u64> {
+        if from == to {
+            Some(0)
+        } else {
+            to.bvsub(from).simplify().as_u64()
+        }
+    }
+    fn nonnull(&self, addr: &BV) -> Bool {
+        addr.eq(BV::from_u64(0, 64)).not()
+    }
+    fn le(&self, left: &BV, right: &BV) -> Bool {
+        left.bvule(right)
+    }
+    fn at_least(&self, addr: &BV, bound: u64) -> Bool {
+        addr.bvuge(BV::from_u64(bound, 64))
+    }
+    fn at_most(&self, addr: &BV, bound: u64) -> Bool {
+        addr.bvule(BV::from_u64(bound, 64))
+    }
+    fn congruent(&self, addr: &BV, value: u64, modulus: u64) -> Bool {
+        addr.bvurem(BV::from_u64(modulus, 64))
+            .eq(BV::from_u64(value % modulus, 64))
+    }
+    fn all(&self, conjuncts: impl IntoIterator<Item = Bool>) -> Bool {
+        Bool::and(&conjuncts.into_iter().collect::<Vec<_>>())
+    }
+    fn any(&self, disjuncts: impl IntoIterator<Item = Bool>) -> Bool {
+        let disjuncts: Vec<_> = disjuncts.into_iter().collect();
+        if disjuncts.is_empty() {
+            Bool::from_bool(false)
+        } else {
+            Bool::or(&disjuncts)
+        }
+    }
+}
+
 fn assert_resources(
     tr: &mut Translator<'_>,
     env: &Env<'_>,
     solver: &ConstraintSolver,
     gathered: &SymbolicPath,
-    incoming: &Incoming,
+    write_spans: &WriteSpans,
     site: &mut Option<austen_lib::gen_dsl::SiteId>,
 ) -> Result<(), SmtError> {
     let claims = &gathered.resources;
     if claims.is_empty() {
         return Ok(());
     }
-    let bv = |n: u64| BV::from_u64(n, 64);
-    let zero = bv(0);
-
     struct Interval {
         active: Bool,
         first: BV,
         end: BV,
-        nonempty: Bool,
+        fixed: Option<FixedInterval>,
     }
 
     let mut intervals = Vec::with_capacity(claims.len());
+    let mut bases = HashMap::new();
     for (i, claim) in claims.iter().enumerate() {
         *site = gathered.sites.resources.get(i).cloned().flatten();
         let active = tr.boolean(env, &claim.active)?;
         let first = tr.term(env, &claim.first_addr)?;
         let first = tr.as_address(&first)?;
-        let last = tr.term(env, &claim.last_addr)?;
-        let last = tr.as_address(&last)?;
-
-        let address_valid = Bool::and(&[&first.eq(&zero).not(), &first.bvule(&last)]);
-        let (valid, nonempty) = if claim.tail_bytes == 0 {
-            (address_valid, Bool::from_bool(false))
+        let translated_last;
+        let last = if claim.first_addr == claim.last_addr {
+            &first
         } else {
-            let contained = incoming
-                .write_regions()
-                .map(|(_, region)| region)
-                .filter(|bounds| claim.tail_bytes <= bounds.size)
-                .map(|bounds| {
-                    Bool::and(&[
-                        &first.bvuge(bv(bounds.base)),
-                        &last.bvule(bv(bounds.base + bounds.size - claim.tail_bytes)),
-                    ])
-                })
-                .collect::<Vec<_>>();
-            let contained = if contained.is_empty() {
-                Bool::from_bool(false)
-            } else {
-                Bool::or(&contained)
-            };
-            (
-                Bool::and(&[&address_valid, &contained]),
-                Bool::from_bool(true),
-            )
+            let last = tr.term(env, &claim.last_addr)?;
+            translated_last = tr.as_address(&last)?;
+            &translated_last
         };
-        assert_hard(tr, solver, &active.implies(&valid));
 
-        let end = last.bvadd(bv(claim.tail_bytes));
+        let run = write_spans.admits(&Addresses, &first, last, claim.tail_bytes);
+        assert_hard(tr, solver, &active.implies(&run.valid));
+        if claim.tail_bytes == 0 {
+            continue;
+        }
+
+        let fixed = run
+            .length
+            .filter(|&length| length != 0)
+            .map(|length| FixedInterval::new(&first, length, &mut bases));
         intervals.push(Interval {
             active,
             first,
-            end,
-            nonempty,
+            end: run.end,
+            fixed,
         });
     }
 
@@ -305,12 +374,65 @@ fn assert_resources(
         for j in (i + 1)..intervals.len() {
             let a = &intervals[i];
             let b = &intervals[j];
-            let both = Bool::and(&[&a.active, &a.nonempty, &b.active, &b.nonempty]);
+            if let (Some(a), Some(b)) = (&a.fixed, &b.fixed)
+                && a.is_apart_from(b)
+            {
+                continue;
+            }
+            let both = Bool::and(&[&a.active, &b.active]);
             let apart = Bool::or(&[&a.end.bvule(&b.first), &b.end.bvule(&a.first)]);
             assert_hard(tr, solver, &both.implies(&apart));
         }
     }
     Ok(())
+}
+
+struct FixedInterval {
+    base: usize,
+    offset: u64,
+    length: u64,
+}
+
+impl FixedInterval {
+    fn new(start: &BV, length: u64, bases: &mut HashMap<Vec<BV>, usize>) -> Self {
+        let start = start.simplify();
+        let (base, offset) = if let Some(offset) = start.as_u64() {
+            (Vec::new(), offset)
+        } else if start
+            .safe_decl()
+            .is_ok_and(|decl| decl.kind() == DeclKind::Badd)
+        {
+            let mut base = Vec::new();
+            let mut offset = 0u64;
+            for term in start.children() {
+                let term = term.as_bv().expect("bit-vector addend");
+                if let Some(value) = term.as_u64() {
+                    offset = offset.wrapping_add(value);
+                } else {
+                    base.push(term);
+                }
+            }
+            base.sort_unstable_by_key(Ast::get_z3_ast);
+            (base, offset)
+        } else {
+            (vec![start], 0)
+        };
+        let next_base = bases.len();
+        let base = *bases.entry(base).or_insert(next_base);
+        Self {
+            base,
+            offset,
+            length,
+        }
+    }
+
+    fn is_apart_from(&self, other: &Self) -> bool {
+        if self.base != other.base {
+            return false;
+        }
+        let distance = other.offset.wrapping_sub(self.offset);
+        distance >= self.length && distance.wrapping_neg() >= other.length
+    }
 }
 
 fn solver_owned<'a>(

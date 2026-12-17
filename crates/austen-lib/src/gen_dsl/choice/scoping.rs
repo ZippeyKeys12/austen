@@ -94,8 +94,11 @@ struct Claims {
     scopes: Vec<KeyClass>,
 }
 
-fn per_iteration(name: &ScopeName, repeats: &SymSet) -> bool {
-    repeats.is_empty() || repeats.is_subset(&name.free_vars())
+fn remaining_repeats(name: &ScopeName, repeats: &SymSet) -> SymSet {
+    if repeats.is_empty() {
+        return SymSet::new();
+    }
+    repeats.difference(&name.free_vars()).cloned().collect()
 }
 
 static NO_REPEATS: SymSet = SymSet::new();
@@ -266,10 +269,9 @@ fn check_in<C: Claiming>(
         GenTermKind::Map { var, body, .. } => check_in(body, claims, &with_binder(repeats, var)),
         GenTermKind::Scope { name, body } => {
             let class = scope_class(term).expect("an explicit scope has a key class");
-            let discharged = per_iteration(name, repeats);
-            let child_repeats = if discharged { &NO_REPEATS } else { repeats };
-            claims.enter_scope(name, class, !discharged, |child| {
-                check_in(body, child, child_repeats)
+            let child_repeats = remaining_repeats(name, repeats);
+            claims.enter_scope(name, class, !child_repeats.is_empty(), |child| {
+                check_in(body, child, &child_repeats)
             })
         }
     }

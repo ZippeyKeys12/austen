@@ -242,6 +242,9 @@ pub(crate) fn concretise_with_evaluator(
         return Err(error.into());
     }
     if let Err(error) = validated {
+        if let austen_lib::gen_dsl::TranslateError::Default(error) = error {
+            return Err(DecodeError::Default(error));
+        }
         if custom_root {
             austen_lib::gen_dsl::TreeLinearizer::new(validator_module, incoming)
                 .linearize_with_evaluator(&validator_term, Env::new(), &tree, &wire_evaluator)
@@ -448,22 +451,21 @@ impl Materialiser<'_, '_> {
         let plan = MapPlan::new(perm, var, var_bt, self.ctx, self.max_array_length)?;
         let mut entries = Vec::new();
         for offset in 0..plan.candidate_count() {
-            let candidate = plan.candidate(offset)?;
+            let (candidate, membership) = plan.candidate_at(offset, perm, var)?;
             let i = self
                 .evaluator
                 .eval(&candidate, env)
                 .and_then(|value| value.as_int())
                 .ok_or(DecodeError::MapBound)?;
+            let active = self
+                .evaluator
+                .eval(&membership, env)
+                .and_then(|value| value.as_bool())
+                .ok_or(DecodeError::MapBound)?;
             let mut fragment = Scope::new();
             let previous_bytes = self.owned_bytes;
-            let (active, value) = env.scoped(var, index_scalar(var_bt, i), |env| {
-                let active = self
-                    .evaluator
-                    .eval(perm, env)
-                    .and_then(|value| value.as_bool())
-                    .ok_or(DecodeError::MapBound)?;
-                let value = self.walk(depth, body, &mut fragment, env)?;
-                Ok::<_, DecodeError>((active, value))
+            let value = env.scoped(var, index_scalar(var_bt, i), |env| {
+                self.walk(depth, body, &mut fragment, env)
             })?;
             if active {
                 scope.try_merge(fragment)?;

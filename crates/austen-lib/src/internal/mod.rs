@@ -30,13 +30,15 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 64;
 pub struct ProductionModules {
     profiles: BTreeMap<PassProfile, Arc<GenModule>>,
     custom: BTreeMap<u8, CustomProducer>,
+    #[cfg(feature = "driver")]
+    pub(crate) recording_target_ids: Vec<u8>,
 }
 
 impl ProductionModules {
     pub fn single(profile: PassProfile, module: Arc<GenModule>) -> Self {
         Self {
             profiles: BTreeMap::from([(profile, module)]),
-            custom: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -98,7 +100,7 @@ impl FromIterator<(PassProfile, Arc<GenModule>)> for ProductionModules {
     fn from_iter<I: IntoIterator<Item = (PassProfile, Arc<GenModule>)>>(iter: I) -> Self {
         Self {
             profiles: iter.into_iter().collect(),
-            custom: BTreeMap::new(),
+            ..Self::default()
         }
     }
 }
@@ -168,9 +170,8 @@ pub enum EngineOpenError {
     #[error("function generator {generator:?} has invalid test-case size argument {argument:?}")]
     InvalidTestCaseSizeArgument { generator: Sym, argument: Sym },
     #[error(
-        "wire and production generator modules disagree on definition order or membership: \
-         production must be the wire table with unreachable auxiliary definitions dropped, in the \
-         wire's order and holding every function generator, followed by appended auxiliaries"
+        "wire and production must agree on function generators and the order of shared definitions, \
+         with production-only helpers after every function generator"
     )]
     DefinitionTableMismatch,
     #[error("wire and production generator modules disagree on their declaration tables")]
@@ -196,57 +197,38 @@ pub(crate) fn validate_module_fork(
     {
         return Err(EngineOpenError::DeclarationMismatch);
     }
-    let mut wire_defs = wire.defs.iter().peekable();
-    for (production_key, production_def) in &production.defs {
-        let matched = loop {
-            match wire_defs.peek().copied() {
-                Some((wire_key, wire_def)) if same_key(wire_key, production_key) => {
-                    break Some(wire_def);
-                }
-                Some((_, wire_def)) if !wire_def.spec => {
-                    wire_defs.next();
-                }
-                _ => break None,
+    let positions: BTreeMap<_, _> = wire
+        .defs
+        .iter()
+        .enumerate()
+        .map(|(index, (key, def))| ((key.num, &key.name), (index, def)))
+        .collect();
+    let mut generators_left = wire.function_generators().count();
+    let mut next = 0;
+    for (key, def) in &production.defs {
+        let Some(&(index, wire_def)) = positions.get(&(key.num, &key.name)) else {
+            if def.spec || generators_left != 0 {
+                return Err(EngineOpenError::DefinitionTableMismatch);
             }
+            continue;
         };
-        match matched {
-            Some(wire_def) => {
-                wire_defs.next();
-                if !wire_def.same_signature(production_def) {
-                    return Err(EngineOpenError::DefinitionMismatch {
-                        generator: production_key.clone(),
-                    });
-                }
-            }
-            None => {
-                if wire_defs.any(|(_, wire_def)| wire_def.spec) {
-                    return Err(EngineOpenError::DefinitionTableMismatch);
-                }
-                let mut appended = production
-                    .defs
-                    .iter()
-                    .skip_while(|(key, _)| !same_key(key, production_key));
-                if appended.any(|(key, def)| {
-                    def.spec
-                        || wire
-                            .defs
-                            .iter()
-                            .any(|(wire_key, _)| same_key(wire_key, key))
-                }) {
-                    return Err(EngineOpenError::DefinitionTableMismatch);
-                }
-                return Ok(());
-            }
+        if index < next {
+            return Err(EngineOpenError::DefinitionTableMismatch);
         }
+        if !wire_def.same_signature(def) {
+            return Err(EngineOpenError::DefinitionMismatch {
+                generator: key.clone(),
+            });
+        }
+        if wire_def.spec {
+            generators_left -= 1;
+        }
+        next = index + 1;
     }
-    if wire_defs.any(|(_, wire_def)| wire_def.spec) {
+    if generators_left != 0 {
         return Err(EngineOpenError::DefinitionTableMismatch);
     }
     Ok(())
-}
-
-fn same_key(a: &Sym, b: &Sym) -> bool {
-    a.num == b.num && a.name == b.name
 }
 
 #[cfg(feature = "driver")]

@@ -5,22 +5,24 @@ use std::path::Path;
 
 use crate::external::{NotFound, TargetCompiler, discover_tool};
 use crate::object::{ProbeError, Side};
-use strum::{EnumCount, EnumIter, IntoEnumIterator};
+use strum::IntoEnumIterator;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, EnumCount, EnumIter)]
-pub enum Coverage {
-    TracePcGuard,
-    SancovCounters,
-    TraceCmp,
-    LegacyTraceCmp,
-    TraceDiv,
-    TraceGep,
-    IndirectCalls,
-    LegacyIndirectCalls,
-    StackDepth,
-    TracePc,
-    FunctionTrace,
-    AflInlineMap,
+stable_tokens! {
+    pub enum Coverage {
+        TracePcGuard => "trace-pc-guard",
+        SancovCounters => "sancov-counters",
+        TraceCmp => "trace-cmp",
+        LegacyTraceCmp => "legacy-trace-cmp",
+        TraceDiv => "trace-div",
+        TraceGep => "trace-gep",
+        IndirectCalls => "indirect-calls",
+        LegacyIndirectCalls => "legacy-indirect-calls",
+        StackDepth => "stack-depth",
+        TracePc => "trace-pc",
+        FunctionTrace => "function-trace",
+        AflInlineMap => "afl-inline-map",
+    }
+    no serde;
 }
 
 impl Coverage {
@@ -151,23 +153,6 @@ impl Coverage {
             &[Coverage::FunctionTrace],
         ),
     ];
-
-    pub fn token(self) -> &'static str {
-        match self {
-            Coverage::TracePcGuard => "trace-pc-guard",
-            Coverage::SancovCounters => "sancov-counters",
-            Coverage::TraceCmp => "trace-cmp",
-            Coverage::LegacyTraceCmp => "legacy-trace-cmp",
-            Coverage::TraceDiv => "trace-div",
-            Coverage::TraceGep => "trace-gep",
-            Coverage::IndirectCalls => "indirect-calls",
-            Coverage::LegacyIndirectCalls => "legacy-indirect-calls",
-            Coverage::StackDepth => "stack-depth",
-            Coverage::TracePc => "trace-pc",
-            Coverage::FunctionTrace => "function-trace",
-            Coverage::AflInlineMap => "afl-inline-map",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

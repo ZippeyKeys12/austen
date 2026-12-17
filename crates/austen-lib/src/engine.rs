@@ -40,6 +40,7 @@ pub struct EngineDescriptor {
     pub function_selection: FunctionSelectionOwner,
     pub producer_options: bool,
     pub max_array_length: bool,
+    pub exit_fast: bool,
     pub coverage: CoveragePolicy,
 }
 
@@ -50,6 +51,7 @@ pub(crate) const TREE_ENGINE_DESCRIPTOR: EngineDescriptor = EngineDescriptor {
     function_selection: FunctionSelectionOwner::Austen,
     producer_options: true,
     max_array_length: true,
+    exit_fast: true,
     coverage: CoveragePolicy {
         observed_by_austen: true,
         can_run_blind: true,
@@ -63,6 +65,7 @@ pub const RAW_GENERATOR_DESCRIPTOR: EngineDescriptor = EngineDescriptor {
     function_selection: FunctionSelectionOwner::Generator,
     producer_options: false,
     max_array_length: false,
+    exit_fast: true,
     coverage: CoveragePolicy {
         observed_by_austen: true,
         can_run_blind: true,
@@ -168,18 +171,22 @@ impl AnyEngine {
     pub fn descriptor(&self) -> EngineDescriptor {
         match self {
             AnyEngine::AustenDriven(generator) => crate::GeneratorFactory::descriptor(generator),
-            AnyEngine::Delegated(engine) => EngineDescriptor {
-                loop_owner: LoopOwner::DelegatedTool,
-                generic_seed: false,
-                entropy_tape: false,
-                function_selection: FunctionSelectionOwner::DelegatedTool,
-                producer_options: false,
-                max_array_length: true,
-                coverage: CoveragePolicy {
-                    observed_by_austen: false,
-                    can_run_blind: DelegatedEngine::capabilities(engine).blind,
-                },
-            },
+            AnyEngine::Delegated(engine) => {
+                let capabilities = DelegatedEngine::capabilities(engine);
+                EngineDescriptor {
+                    loop_owner: LoopOwner::DelegatedTool,
+                    generic_seed: false,
+                    entropy_tape: false,
+                    function_selection: FunctionSelectionOwner::DelegatedTool,
+                    producer_options: false,
+                    max_array_length: true,
+                    exit_fast: capabilities.exit_fast,
+                    coverage: CoveragePolicy {
+                        observed_by_austen: false,
+                        can_run_blind: capabilities.blind,
+                    },
+                }
+            }
         }
     }
 }
@@ -275,10 +282,9 @@ impl Engine for AnyDelegatedEngine {
 
     fn campaign(&self, cfg: CampaignConfig) -> Result<CampaignReport, CampaignError> {
         if cfg.exit_fast {
-            return Err(CampaignError::Unrunnable(
-                "--exit-fast requires an Austen-driven campaign whose loop can stop after a finding"
-                    .into(),
-            ));
+            DelegatedEngine::capabilities(self)
+                .validate_exit_fast(cfg.budget == Budget::Build)
+                .map_err(|why| CampaignError::Unrunnable(why.into()))?;
         }
         if cfg.strict_duration {
             return Err(CampaignError::Unrunnable(
@@ -297,6 +303,11 @@ impl Engine for AnyDelegatedEngine {
             &cfg.wire_module,
             &cfg.production_modules,
         )?;
+        if matches!(cfg.budget, Budget::FunctionSeconds { .. }) {
+            return Err(CampaignError::Unrunnable(
+                "per-function timing requires an Austen-selected tree generator".into(),
+            ));
+        }
         if cfg.budget == Budget::Tape {
             let engine = AnyEngine::Delegated(*self).selection_label();
             return Err(CampaignError::Unrunnable(format!(
@@ -334,6 +345,7 @@ impl Engine for AnyDelegatedEngine {
                     heap_bytes: cfg.heap_bytes,
                     allow_unstable_addresses: cfg.allow_unstable_addresses,
                     duration_secs,
+                    exit_fast: cfg.exit_fast,
                     corpus_snapshot_interval: cfg.corpus_snapshot_interval,
                     build_only: matches!(cfg.budget, Budget::Build),
                     instrumented: cfg.instrumented,

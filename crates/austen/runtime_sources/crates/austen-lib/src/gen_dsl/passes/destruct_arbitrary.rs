@@ -20,9 +20,20 @@ pub fn destruct_arbitrary(
     })
 }
 
-fn base_type_of(ct: &Sctype) -> Result<BaseType, TransformError> {
+pub(super) fn base_type_of(ct: &Sctype) -> Result<BaseType, TransformError> {
     ct.to_base_type()
         .ok_or_else(|| TransformError::UnsupportedSctype { ct: ct.clone() })
+}
+
+pub(super) fn struct_members<'a>(
+    tag: &Sym,
+    structs: &'a [(Sym, StructDef)],
+) -> Result<&'a [(Id, Sctype)], TransformError> {
+    structs
+        .iter()
+        .find(|(name, _)| name == tag)
+        .map(|(_, def)| def.members.as_slice())
+        .ok_or_else(|| TransformError::UnknownStruct { tag: tag.clone() })
 }
 
 fn expand_struct(
@@ -30,12 +41,7 @@ fn expand_struct(
     structs: &[(Sym, StructDef)],
     syms: &mut SymGen,
 ) -> Result<GenTerm, TransformError> {
-    let members = &structs
-        .iter()
-        .find(|(name, _)| name == tag)
-        .ok_or_else(|| TransformError::UnknownStruct { tag: tag.clone() })?
-        .1
-        .members;
+    let members = struct_members(tag, structs)?;
 
     let binders: Vec<(Sym, Id, Sctype)> = members
         .iter()
@@ -58,7 +64,7 @@ fn expand_struct(
         })
 }
 
-fn arbitrary_of_sctype(
+pub(crate) fn arbitrary_of_sctype(
     ct: &Sctype,
     structs: &[(Sym, StructDef)],
     syms: &mut SymGen,

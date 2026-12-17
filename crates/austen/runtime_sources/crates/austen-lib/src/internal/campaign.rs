@@ -11,8 +11,8 @@ use crate::campaign::{
 };
 use crate::coverage::{Journal, Novelty, Provenance, Timing};
 use crate::findings::{
-    ArtifactFolders, ArtifactValidator, Corpus, Crashes, Replay, RetainedArtifact,
-    RetainedArtifacts, Store, validate_all_disk_backed,
+    ArtifactFolders, ArtifactValidator, Corpus, Crashes, FindingsError, Measured, Replay,
+    RetainedArtifact, RetainedArtifacts, Store, ValidatedArtifact, validate_all_disk_backed,
 };
 use crate::gen_dsl::{Timings, merge_timings};
 use crate::generator::{
@@ -75,6 +75,101 @@ fn open_spool_then<T>(layout: SpoolLayout, next: impl FnOnce() -> T) -> (Spool, 
     let spool = Spool::open(layout);
     let result = next();
     (spool, result)
+}
+
+#[derive(Clone, Copy)]
+struct PollClock {
+    budget: Budget,
+    started: Instant,
+    deadline: Option<Instant>,
+}
+
+impl PollClock {
+    fn new(budget: Budget, started: Instant) -> Self {
+        Self {
+            budget,
+            started,
+            deadline: campaign_deadline(started, budget),
+        }
+    }
+}
+
+struct FunctionClock {
+    seconds: std::num::NonZeroU64,
+    functions: std::num::NonZeroUsize,
+    position: usize,
+    clock: Option<PollClock>,
+}
+
+#[derive(Clone, Copy)]
+struct FunctionWindow {
+    position: usize,
+    count: usize,
+    seconds: std::num::NonZeroU64,
+    clock: PollClock,
+}
+
+impl FunctionWindow {
+    fn progress(self, now: Instant) -> observe::FunctionProgress {
+        observe::FunctionProgress {
+            index: self.position,
+            count: self.count,
+            elapsed: now.duration_since(self.clock.started),
+            budget: std::time::Duration::from_secs(self.seconds.get()),
+        }
+    }
+}
+
+impl FunctionClock {
+    fn new(budget: Budget) -> Option<Self> {
+        let Budget::FunctionSeconds { seconds, functions } = budget else {
+            return None;
+        };
+        Some(Self {
+            seconds,
+            functions,
+            position: 0,
+            clock: None,
+        })
+    }
+
+    fn current(&mut self, now: Instant, on_advance: impl FnMut()) -> Option<FunctionWindow> {
+        if self
+            .clock
+            .is_some_and(|clock| timed_budget_spent(clock.budget, clock.started, now))
+        {
+            self.advance(on_advance);
+        }
+        if self.position >= self.functions.get() {
+            return None;
+        }
+        Some(FunctionWindow {
+            position: self.position,
+            count: self.functions.get(),
+            seconds: self.seconds,
+            clock: *self
+                .clock
+                .get_or_insert_with(|| PollClock::new(Budget::Seconds(self.seconds.get()), now)),
+        })
+    }
+
+    fn advance(&mut self, mut on_advance: impl FnMut()) {
+        self.position += 1;
+        self.clock = None;
+        if self.position < self.functions.get() {
+            on_advance();
+        }
+    }
+}
+
+fn next_window(clock: &mut Option<FunctionClock>, on_advance: impl FnMut()) -> bool {
+    match clock {
+        Some(clock) => {
+            clock.advance(on_advance);
+            true
+        }
+        None => false,
+    }
 }
 
 fn campaign_deadline(started: Instant, budget: Budget) -> Option<Instant> {
@@ -272,73 +367,93 @@ fn archive_spooled(
     };
 
     let mut archived = Archived::default();
-    for token in canonical {
+    let payloads = canonical.into_iter().map(|token| {
         let Some(retention) = Retention::parse(token.source()) else {
-            return Err(archive_fail(
-                archived,
-                CampaignError::Unrunnable(format!(
-                    "validation returned unknown internal candidate {}",
-                    token.source().display(),
-                )),
-            ));
+            return Err(CampaignError::Unrunnable(format!(
+                "validation returned unknown internal candidate {}",
+                token.source().display(),
+            )));
         };
-        let artifact = match token.materialize() {
-            Ok(artifact) => artifact,
-            Err(error) => return Err(archive_fail(archived, error)),
-        };
-        let measured = match replay.measure(artifact.bytes()) {
-            Ok(measured) => measured,
-            Err(error) => {
-                reporter.emit(|| {
-                    RunEvent::Warning(observe::Warning::ReplayFailed {
-                        message: error.to_string(),
-                    })
-                });
-                continue;
-            }
-        };
-        let Some(classified) = artifact.classify(&measured) else {
+        Ok((retention, token.materialize()?))
+    });
+    match replay.measure_each(
+        payloads,
+        |(_, artifact)| artifact.bytes(),
+        |(retention, artifact), measured| {
+            promote_replayed(
+                retention,
+                &artifact,
+                measured,
+                folders,
+                reporter,
+                journal,
+                &mut archived,
+            )
+        },
+    ) {
+        Ok(()) => Ok(archived),
+        Err(error) => Err(archive_fail(archived, error)),
+    }
+}
+
+fn promote_replayed(
+    retention: Retention,
+    artifact: &ValidatedArtifact,
+    measured: Result<Measured, FindingsError>,
+    folders: &ArtifactFolders,
+    reporter: &Reporter,
+    journal: &mut Journal,
+    archived: &mut Archived,
+) -> Result<(), CampaignError> {
+    let measured = match measured {
+        Ok(measured) => measured,
+        Err(error) => {
             reporter.emit(|| {
                 RunEvent::Warning(observe::Warning::ReplayFailed {
-                    message: format!(
-                        "checked validation and replay disagreed for {}",
-                        artifact.source().display(),
-                    ),
+                    message: error.to_string(),
                 })
             });
-            continue;
-        };
-        tracing::trace!(
-            target: "austen::artifact",
-            source = %artifact.source().display(),
-            observed_killed = retention.killed,
-            observed_pre_failed = retention.pre_failed,
-            observed_parse_rejected = retention.parse_rejected,
-            outcome = classified.outcome().token(),
-        );
-        let outcome = classified.outcome();
-        let is_crash_finding = outcome.is_crash_finding();
-        let path = match Store::promote_outcome(
-            folders,
-            &classified,
-            journal,
-            Some(retention.elapsed_ms),
-            retention.coverage.unwrap_or(Provenance::Recorded),
-            Timing::Observed,
-        ) {
-            Ok(path) => path,
-            Err(error) => return Err(archive_fail(archived, error)),
-        };
-        archived
-            .retained
-            .insert(RetainedArtifact::new(outcome, path.clone()));
-        if is_crash_finding {
-            archived.filed.insert(path);
-        } else {
-            archived.kept.insert(path);
+            return Ok(());
         }
+    };
+    let Some(classified) = artifact.classify(&measured) else {
+        reporter.emit(|| {
+            RunEvent::Warning(observe::Warning::ReplayFailed {
+                message: format!(
+                    "checked validation and replay disagreed for {}",
+                    artifact.source().display(),
+                ),
+            })
+        });
+        return Ok(());
+    };
+    tracing::trace!(
+        target: "austen::artifact",
+        source = %artifact.source().display(),
+        observed_killed = retention.killed,
+        observed_pre_failed = retention.pre_failed,
+        observed_parse_rejected = retention.parse_rejected,
+        outcome = classified.outcome().token(),
+    );
+    let outcome = classified.outcome();
+    let is_crash_finding = outcome.is_crash_finding();
+    let path = Store::promote_outcome(
+        folders,
+        &classified,
+        journal,
+        Some(retention.elapsed_ms),
+        retention.coverage.unwrap_or(Provenance::Recorded),
+        Timing::Observed,
+    )?;
+    archived
+        .retained
+        .insert(RetainedArtifact::new(outcome, path.clone()));
+    if is_crash_finding {
+        archived.filed.insert(path);
+    } else {
+        archived.kept.insert(path);
     }
-    Ok(archived)
+    Ok(())
 }
 
 impl Engine for AnyGenerator {
@@ -369,7 +484,24 @@ pub fn campaign_with_generator_factory(
             "--exit-fast requires a live campaign rather than build-only or replay".into(),
         ));
     }
-    if cfg.strict_duration && !matches!(cfg.budget, Budget::Seconds(seconds) if seconds > 0) {
+    if let Budget::FunctionSeconds { functions, .. } = cfg.budget {
+        if functions.get() != cfg.functions.len() {
+            return Err(CampaignError::Unrunnable(
+                "per-function duration count does not match the selected functions".into(),
+            ));
+        }
+        if factory.descriptor().function_selection != crate::FunctionSelectionOwner::Austen {
+            return Err(CampaignError::Unrunnable(
+                "per-function duration requires an Austen-owned tree function selector".into(),
+            ));
+        }
+    }
+    if cfg.strict_duration
+        && !matches!(
+            cfg.budget,
+            Budget::FunctionSeconds { .. } | Budget::Seconds(1..)
+        )
+    {
         return Err(CampaignError::Unrunnable(
             "--strict-duration requires a live campaign with an explicit nonzero seconds budget"
                 .into(),
@@ -496,7 +628,7 @@ pub fn campaign_with_generator_factory(
     };
 
     let (mut inputs, mut crashes, mut rejected) = (0usize, 0usize, 0usize);
-    let mut dropped_input: Option<(u8, &'static str)> = None;
+    let mut dropped_inputs: BTreeMap<(u8, &'static str), u64> = BTreeMap::new();
     let mut post_failed = 0usize;
     let mut last_post = harness.tally().map_or(0, |t| t.post_failed);
     let recording = cfg.instrumented && !matches!(cfg.budget, Budget::Build);
@@ -510,7 +642,8 @@ pub fn campaign_with_generator_factory(
     let mut tyche = TycheWriter::open(cfg.tyche.as_deref(), SystemTime::now(), &cfg.reporter);
     let mut timing = Timings::new();
     let mut next_tick = started + SNAPSHOT_TICK;
-    let deadline = campaign_deadline(started, cfg.budget);
+    let campaign_clock = PollClock::new(cfg.budget, started);
+    let mut function_clock = FunctionClock::new(cfg.budget);
     let mut stop_reason = StopReason::Budget;
     let mut generator_failure = None;
     let mut campaign_failure = None;
@@ -521,6 +654,14 @@ pub fn campaign_with_generator_factory(
             stop_reason = StopReason::Cancelled;
             break;
         }
+        let function_window = match &mut function_clock {
+            Some(clock) => match clock.current(now, || source.reset_size_policy()) {
+                Some(window) => Some(window),
+                None => break,
+            },
+            None => None,
+        };
+
         let left = source.replay_remaining().unwrap_or(0);
         match cfg.budget {
             Budget::Build => unreachable!("build-only returned before opening a generator"),
@@ -537,7 +678,11 @@ pub fn campaign_with_generator_factory(
                     RunEvent::Snapshot(CampaignSnapshot {
                         kind: CampaignKind::Internal,
                         elapsed: now.duration_since(started),
-                        budget: cfg.budget.seconds().map(std::time::Duration::from_secs),
+                        budget: cfg
+                            .budget
+                            .campaign_seconds()
+                            .map(std::time::Duration::from_secs),
+                        function_progress: function_window.map(|window| window.progress(now)),
                         inputs: Some(inputs as u64),
                         rejected: Some(rejected as u64),
                         rejections_total: Some(source.rejections().backtracks()),
@@ -553,10 +698,14 @@ pub fn campaign_with_generator_factory(
             }
         }
 
-        let wake_at = deadline.map_or(next_tick, |deadline| deadline.min(next_tick));
+        let clock = function_window.map_or(campaign_clock, |window| window.clock);
+        let wake_at = clock
+            .deadline
+            .map_or(next_tick, |deadline| deadline.min(next_tick));
         let poll = source.poll_next(
             GenerateCx::new(&cfg.cancel, wake_at, matches!(cfg.budget, Budget::Tape))
-                .with_deadline(deadline),
+                .with_deadline(clock.deadline)
+                .with_function_position(function_window.map(|window| window.position)),
         );
         let poll_completed_at = if cfg.strict_duration {
             Instant::now()
@@ -575,13 +724,20 @@ pub fn campaign_with_generator_factory(
                 if let Some(reason) = stop_after_poll(
                     &cfg.cancel,
                     cfg.strict_duration,
-                    cfg.budget,
-                    started,
+                    clock.budget,
+                    clock.started,
                     poll_completed_at,
                 ) {
-                    dropped_input = source
-                        .last_attempt()
-                        .map(|attempt| (attempt.function_id, attempt.engine));
+                    if let Some(attempt) = source.last_attempt() {
+                        *dropped_inputs
+                            .entry((attempt.function_id, attempt.engine))
+                            .or_default() += 1;
+                    }
+                    if reason == StopReason::Budget
+                        && next_window(&mut function_clock, || source.reset_size_policy())
+                    {
+                        continue;
+                    }
                     stop_reason = reason;
                     break;
                 }
@@ -747,11 +903,14 @@ pub fn campaign_with_generator_factory(
             }
             Ok(GeneratePoll::Pending) => continue,
             Ok(GeneratePoll::Interrupted) => {
-                stop_reason = if cfg.cancel.is_cancelled() {
-                    StopReason::Cancelled
-                } else {
-                    StopReason::Budget
-                };
+                if cfg.cancel.is_cancelled() {
+                    stop_reason = StopReason::Cancelled;
+                    break;
+                }
+                if next_window(&mut function_clock, || source.reset_size_policy()) {
+                    continue;
+                }
+                stop_reason = StopReason::Budget;
                 break;
             }
             Ok(GeneratePoll::Exhausted) => break,
@@ -892,14 +1051,12 @@ pub fn campaign_with_generator_factory(
                 generated
                     .into_iter()
                     .map(|mut function| {
-                        if let Some((function_id, engine)) = dropped_input
-                            && function.id == function_id
-                            && let Some(member) = function
-                                .members
-                                .iter_mut()
-                                .find(|member| member.engine == engine)
-                        {
-                            member.inputs = member.inputs.saturating_sub(1);
+                        for member in &mut function.members {
+                            let dropped = dropped_inputs
+                                .get(&(function.id, member.engine))
+                                .copied()
+                                .unwrap_or(0);
+                            member.inputs = member.inputs.saturating_sub(dropped);
                         }
                         if let Some(executed) = functions.get(&function.id) {
                             function.absorb_execution(executed);

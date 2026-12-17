@@ -1,5 +1,4 @@
 use super::*;
-use austen_lib::spec::eval::integer;
 
 const ACCESS_CHUNK_BYTES: u64 = 64 * 1024;
 const FOREIGN_PROBE_BYTES: u64 = 16 * 1024 * 1024;
@@ -11,19 +10,9 @@ pub(super) struct Range {
 }
 
 impl Range {
-    pub(super) fn new(
-        base: u64,
-        stride: u64,
-        key: &BaseType,
-        domain: &std::ops::Range<i128>,
-    ) -> Option<Self> {
-        if domain.is_empty() || !matches!(key, BaseType::Integer | BaseType::Bits(_, _)) {
+    pub(super) fn new(base: u64, stride: u64, domain: &std::ops::Range<i128>) -> Option<Self> {
+        if domain.is_empty() {
             return None;
-        }
-        for endpoint in [domain.start, domain.end - 1] {
-            if integer(index_value(key, endpoint).ok()?)? != endpoint {
-                return None;
-            }
         }
         Some(Self {
             first: base.wrapping_add(stride.wrapping_mul(domain.start as u64)),
@@ -34,27 +23,6 @@ impl Range {
 }
 
 impl Reader<'_> {
-    pub(super) fn range_permitted(
-        &self,
-        permission: &IndexTerm,
-        q: &(Sym, BaseType),
-        domain: &std::ops::Range<i128>,
-        env: &mut SymMap<Value>,
-    ) -> bool {
-        let (Ok(first), Ok(last)) = (
-            index_value(&q.1, domain.start),
-            index_value(&q.1, domain.end - 1),
-        ) else {
-            return false;
-        };
-        let previous = env.insert(q.0.clone(), first);
-        let first = self.eval(permission, env).and_then(boolean);
-        env.insert(q.0.clone(), last);
-        let last = self.eval(permission, env).and_then(boolean);
-        restore(env, &q.0, previous);
-        first == Some(true) && last == Some(true)
-    }
-
     pub(super) fn take_quantified(
         &mut self,
         ct: &Sctype,

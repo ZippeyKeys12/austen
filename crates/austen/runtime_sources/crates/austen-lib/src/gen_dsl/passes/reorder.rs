@@ -1,8 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use petgraph::Direction::Incoming;
+use petgraph::algo::{DfsSpace, has_path_connecting};
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::Visitable;
+
 use crate::gen_dsl::lang::gen_term::{GenTerm, GenTermKind};
 use crate::gen_dsl::lang::index_term::{BinOp, IndexTerm, Term};
 use crate::gen_dsl::lang::logical_constraint::LogicalConstraint;
 use crate::gen_dsl::lang::sctype::Sctype;
-use crate::gen_dsl::lang::sym::{Sym, SymMap, SymSet};
+use crate::gen_dsl::lang::sym::{Sym, SymSet};
 use crate::gen_dsl::passes::TransformError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,103 +75,83 @@ pub(super) fn rebuild(stmts: Vec<Stmt>, last: GenTerm) -> GenTerm {
     })
 }
 
+type SymbolGraph = DiGraph<Sym, ()>;
+
 #[derive(Default)]
-struct Digraph {
-    verts: SymSet,
-    succs: SymMap<SymSet>,
+struct SpineDependencies {
+    graph: SymbolGraph,
+    by_number: BTreeMap<u64, NodeIndex>,
+    search: DfsSpace<NodeIndex, <SymbolGraph as Visitable>::Map>,
 }
 
-impl Digraph {
-    fn add_vertex(&mut self, sym: &Sym) {
-        if !self.verts.contains(sym) {
-            self.verts.insert(sym.clone());
-        }
+impl SpineDependencies {
+    fn ensure_vertex(&mut self, sym: &Sym) -> NodeIndex {
+        *self
+            .by_number
+            .entry(sym.num)
+            .or_insert_with(|| self.graph.add_node(sym.clone()))
     }
 
-    fn add_edge(&mut self, before: &Sym, after: &Sym) {
-        self.add_vertex(before);
-        self.add_vertex(after);
-        self.succs
-            .entry(before.clone())
-            .or_default()
-            .insert(after.clone());
+    fn require_before(&mut self, before: &Sym, after: &Sym) {
+        let before = self.ensure_vertex(before);
+        let after = self.ensure_vertex(after);
+        self.graph.update_edge(before, after, ());
     }
 
-    fn reaches(&self, from: &Sym, to: &Sym) -> bool {
-        if from == to {
-            return true;
-        }
-        let mut seen = SymSet::new();
-        let mut stack = vec![from];
-        while let Some(cur) = stack.pop() {
-            for next in self.succs.get(cur).into_iter().flatten() {
-                if next == to {
-                    return true;
-                }
-                if seen.insert(next.clone()) {
-                    stack.push(next);
-                }
-            }
-        }
-        false
-    }
-
-    fn add_edge_no_cycle(&mut self, before: &Sym, after: &Sym) {
-        if self.reaches(after, before) {
+    fn prefer_before(&mut self, before: &Sym, after: &Sym) {
+        if before == after {
             return;
         }
-        self.add_edge(before, after);
+        let before = self.ensure_vertex(before);
+        let after = self.ensure_vertex(after);
+        if !has_path_connecting(&self.graph, after, before, Some(&mut self.search)) {
+            self.graph.update_edge(before, after, ());
+        }
     }
 
     fn topo_sort(&self) -> Result<Vec<Sym>, Sym> {
-        let mut indegree: SymMap<usize> = self.verts.iter().map(|s| (s.clone(), 0)).collect();
-        for afters in self.succs.values() {
-            for after in afters {
-                *indegree
-                    .get_mut(after)
-                    .expect("edge endpoints are vertices") += 1;
-            }
-        }
-        let mut ready: SymSet = indegree
-            .iter()
-            .filter(|(_, d)| **d == 0)
-            .map(|(s, _)| s.clone())
+        let mut indegree: Vec<_> = self
+            .graph
+            .node_indices()
+            .map(|n| self.graph.neighbors_directed(n, Incoming).count())
             .collect();
-        let mut out = Vec::with_capacity(self.verts.len());
-        while let Some(next) = ready.pop_first() {
-            for after in self.succs.get(&next).into_iter().flatten() {
-                let d = indegree
-                    .get_mut(after)
-                    .expect("edge endpoints are vertices");
-                *d -= 1;
-                if *d == 0 {
-                    ready.insert(after.clone());
+        let mut ready: BTreeSet<_> = self
+            .graph
+            .externals(Incoming)
+            .map(|n| (self.graph[n].num, n))
+            .collect();
+        let mut order = Vec::with_capacity(self.graph.node_count());
+        while let Some((_, next)) = ready.pop_first() {
+            order.push(self.graph[next].clone());
+            for after in self.graph.neighbors(next) {
+                let degree = &mut indegree[after.index()];
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.insert((self.graph[after].num, after));
                 }
             }
-            out.push(next);
         }
-        if out.len() < self.verts.len() {
-            let stuck = self
-                .verts
-                .iter()
-                .find(|s| !out.contains(s))
-                .expect("a vertex the sort never freed exists")
-                .clone();
-            return Err(stuck);
+        if order.len() == self.graph.node_count() {
+            return Ok(order);
         }
-        Ok(out)
+        let blocked = self
+            .by_number
+            .values()
+            .find(|n| indegree[n.index()] > 0)
+            .expect("a cyclic spine has a blocked symbol");
+        Err(self.graph[*blocked].clone())
     }
 }
 
-fn collect_dependencies(iargs: &SymSet, stmts: &[Stmt], g: &mut Digraph) {
+fn collect_dependencies(iargs: &SymSet, stmts: &[Stmt], deps: &mut SpineDependencies) {
     for stmt in stmts {
         let Stmt::LetStar { var, value } = stmt else {
             continue;
         };
-        g.add_vertex(var);
+        deps.ensure_vertex(var);
         for read in value.free_vars() {
             if !iargs.contains(&read) {
-                g.add_edge(&read, var);
+                deps.require_before(&read, var);
             }
         }
     }
@@ -181,10 +168,12 @@ fn eq_target(side: &IndexTerm) -> Option<&Sym> {
     }
 }
 
-fn consider_equalities(iargs: &SymSet, stmts: &[Stmt], g: &mut Digraph) {
+fn consider_equalities(iargs: &SymSet, stmts: &[Stmt], deps: &mut SpineDependencies) {
     for stmt in stmts {
         match stmt {
-            Stmt::LetStar { var, .. } => g.add_vertex(var),
+            Stmt::LetStar { var, .. } => {
+                deps.ensure_vertex(var);
+            }
             Stmt::Assert(LogicalConstraint::T(it)) => {
                 let Term::Binop(BinOp::Eq, lhs, rhs) = &it.term else {
                     continue;
@@ -200,7 +189,7 @@ fn consider_equalities(iargs: &SymSet, stmts: &[Stmt], g: &mut Digraph) {
                     if iargs.contains(&read) || read == *x {
                         continue;
                     }
-                    g.add_edge_no_cycle(&read, x);
+                    deps.prefer_before(&read, x);
                 }
             }
             Stmt::Assert(LogicalConstraint::Forall { .. })
@@ -211,19 +200,11 @@ fn consider_equalities(iargs: &SymSet, stmts: &[Stmt], g: &mut Digraph) {
 }
 
 fn contains_call(gt: &GenTerm) -> bool {
-    match &gt.term {
-        GenTermKind::Call { .. } => true,
-        GenTermKind::Arbitrary | GenTermKind::Return(_) => false,
-        GenTermKind::Asgn { rest, .. }
-        | GenTermKind::WriteChoice { rest, .. }
-        | GenTermKind::Assert { rest, .. } => contains_call(rest),
-        GenTermKind::LetStar { value, rest, .. } => contains_call(value) || contains_call(rest),
-        GenTermKind::Ite { then_, else_, .. } => contains_call(then_) || contains_call(else_),
-        GenTermKind::Map { body, .. } | GenTermKind::Scope { body, .. } => contains_call(body),
-    }
+    gt.pre_order()
+        .any(|node| matches!(node.term, GenTermKind::Call { .. }))
 }
 
-fn consider_constrained_calls(from_calls: &SymSet, stmts: &[Stmt], g: &mut Digraph) {
+fn consider_constrained_calls(from_calls: &SymSet, stmts: &[Stmt], deps: &mut SpineDependencies) {
     let Some((first, rest)) = stmts.split_first() else {
         return;
     };
@@ -231,43 +212,43 @@ fn consider_constrained_calls(from_calls: &SymSet, stmts: &[Stmt], g: &mut Digra
         Stmt::LetStar { var, value } if contains_call(value) => {
             let mut grown = from_calls.clone();
             grown.insert(var.clone());
-            consider_constrained_calls(&grown, rest, g);
+            consider_constrained_calls(&grown, rest, deps);
         }
         Stmt::LetStar { .. } | Stmt::Asgn { .. } | Stmt::WriteChoice { .. } => {
-            consider_constrained_calls(from_calls, rest, g)
+            consider_constrained_calls(from_calls, rest, deps)
         }
         Stmt::Assert(lc) => {
-            consider_constrained_calls(from_calls, rest, g);
+            consider_constrained_calls(from_calls, rest, deps);
             let reads: SymSet = lc.free_vars_bts().into_keys().collect();
             for constrained in reads.difference(from_calls) {
                 for from_call in reads.intersection(from_calls) {
-                    g.add_edge_no_cycle(from_call, constrained);
+                    deps.prefer_before(from_call, constrained);
                 }
             }
         }
     }
 }
 
-fn consider_original_ordering(stmts: &[Stmt], g: &mut Digraph) {
+fn consider_original_ordering(stmts: &[Stmt], deps: &mut SpineDependencies) {
     let mut defined = SymSet::new();
     for stmt in stmts {
         let Stmt::LetStar { var, .. } = stmt else {
             continue;
         };
         for earlier in &defined {
-            g.add_edge_no_cycle(earlier, var);
+            deps.prefer_before(earlier, var);
         }
         defined.insert(var.clone());
     }
 }
 
 fn variable_ordering(iargs: &SymSet, stmts: &[Stmt]) -> Result<Vec<Sym>, TransformError> {
-    let mut g = Digraph::default();
-    collect_dependencies(iargs, stmts, &mut g);
-    consider_equalities(iargs, stmts, &mut g);
-    consider_constrained_calls(&SymSet::new(), stmts, &mut g);
-    consider_original_ordering(stmts, &mut g);
-    g.topo_sort()
+    let mut deps = SpineDependencies::default();
+    collect_dependencies(iargs, stmts, &mut deps);
+    consider_equalities(iargs, stmts, &mut deps);
+    consider_constrained_calls(&SymSet::new(), stmts, &mut deps);
+    consider_original_ordering(stmts, &mut deps);
+    deps.topo_sort()
         .map_err(|sym| TransformError::CyclicSpineDependency { sym })
 }
 
@@ -291,26 +272,70 @@ pub(super) fn stmt_binds(stmt: &Stmt) -> Option<&Sym> {
     }
 }
 
+fn pointer_order_operands(constraint: &LogicalConstraint) -> Option<(&Sym, &Sym)> {
+    let LogicalConstraint::T(term) = constraint else {
+        return None;
+    };
+    let Term::Binop(BinOp::LtPointer | BinOp::LePointer, lhs, rhs) = &term.term else {
+        return None;
+    };
+    Some((lhs.as_sym()?, rhs.as_sym()?))
+}
+
+fn stmt_ready(stmt: &Stmt, vars: &SymSet) -> bool {
+    !matches!(stmt, Stmt::LetStar { .. }) && stmt_reads(stmt).is_subset(vars)
+}
+
+enum Placement {
+    Now,
+    AfterClaims,
+    Pending,
+}
+
 fn drain_schedulable(stmts: Vec<Stmt>, vars: &SymSet, out: &mut Vec<Stmt>) -> Vec<Stmt> {
-    stmts
-        .into_iter()
-        .filter_map(|stmt| {
-            let schedulable = match &stmt {
-                Stmt::Asgn { addr, value, .. } => {
-                    addr.free_vars().is_subset(vars) && value.free_vars().is_subset(vars)
-                }
-                Stmt::Assert(lc) => lc.free_vars_bts().keys().all(|read| vars.contains(read)),
-                Stmt::WriteChoice { value, .. } => value.free_vars().is_subset(vars),
-                Stmt::LetStar { .. } => false,
+    let ready: Vec<bool> = stmts.iter().map(|stmt| stmt_ready(stmt, vars)).collect();
+    let mut claimed = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
+    for (stmt, &ready) in stmts.iter().zip(&ready) {
+        if let Stmt::Asgn { addr, .. } = stmt
+            && let Some(pointer) = addr.as_sym()
+        {
+            claimed.insert(pointer);
+            if !ready {
+                blocked.insert(pointer);
+            }
+        }
+    }
+    let placements: Vec<Placement> = stmts
+        .iter()
+        .zip(&ready)
+        .map(|(stmt, &ready)| {
+            let operands = match stmt {
+                Stmt::Assert(lc) => pointer_order_operands(lc),
+                _ => None,
             };
-            if schedulable {
-                out.push(stmt);
-                None
-            } else {
-                Some(stmt)
+            match operands {
+                _ if !ready => Placement::Pending,
+                Some((l, r)) if blocked.contains(l) || blocked.contains(r) => Placement::Pending,
+                Some((l, r)) if claimed.contains(l) || claimed.contains(r) => {
+                    Placement::AfterClaims
+                }
+                _ => Placement::Now,
             }
         })
-        .collect()
+        .collect();
+
+    let mut pending = Vec::new();
+    let mut after_claims = Vec::new();
+    for (stmt, placement) in stmts.into_iter().zip(placements) {
+        match placement {
+            Placement::Now => out.push(stmt),
+            Placement::AfterClaims => after_claims.push(stmt),
+            Placement::Pending => pending.push(stmt),
+        }
+    }
+    out.extend(after_claims);
+    pending
 }
 
 fn statement_ordering(iargs: &SymSet, stmts: Vec<Stmt>) -> Result<Vec<Stmt>, TransformError> {

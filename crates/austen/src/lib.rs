@@ -62,7 +62,12 @@ fn install_tracing(output: &render::Output) {
             .unwrap_or_else(|_| EnvFilter::new(output.verbosity.filter()));
         let _ = tracing_subscriber::registry()
             .with(filter)
-            .with(fmt::layer().with_writer(std::io::stderr).without_time())
+            .with(
+                fmt::layer()
+                    .with_writer(render::diagnostics::writer)
+                    .with_ansi(output.colors_on())
+                    .without_time(),
+            )
             .try_init();
     });
 }
@@ -135,7 +140,9 @@ fn classify(e: &Error) -> Failure {
             C::HeapMalformed { .. } => at(Stage::Spawn, K::DriverHeapMalformed, Who::Austen),
             C::SpoolPathConflict { .. } => at(Stage::Spawn, K::DriverIo, Who::Environment),
             C::SpoolPathResolution { .. } => at(Stage::Spawn, K::DriverIo, Who::Environment),
-            C::Unrunnable(_) => at(Stage::Generate, K::DriverUnrunnable, Who::Spec),
+            C::Unrunnable(_) | C::NoRunnableGenerators => {
+                at(Stage::Generate, K::DriverUnrunnable, Who::Spec)
+            }
             C::OracleInternal(_) => at(Stage::Dispatch, K::DriverUnrunnable, Who::Austen),
             C::Generator { phase, .. } => at(
                 match *phase {
@@ -192,7 +199,8 @@ fn classify(e: &Error) -> Failure {
                 Who::Environment,
             ),
         },
-        Error::Driver(d) => match d {
+        Error::Driver(d) => match d.split_unsupported().0 {
+            D::WithUnsupported { .. } => unreachable!("split_unsupported unwraps the diagnostics"),
             D::GeneratorSource(source) => {
                 use austen_lib::driver::GeneratorSourceError as G;
                 match source {
@@ -204,6 +212,11 @@ fn classify(e: &Error) -> Failure {
                     G::UnknownFunction { .. } => {
                         at(Stage::Convert, K::DriverNoSuchFunction, Who::Environment)
                     }
+                    G::InvalidFunctionSelection { .. } => at(
+                        Stage::Convert,
+                        K::DriverInvalidFunctionSelection,
+                        Who::Environment,
+                    ),
                     G::Functions { source, .. }
                         if matches!(
                             source.as_ref(),
@@ -225,6 +238,11 @@ fn classify(e: &Error) -> Failure {
             D::NoSuchFunction { .. } => {
                 at(Stage::Convert, K::DriverNoSuchFunction, Who::Environment)
             }
+            D::InvalidFunctionSelection { .. } => at(
+                Stage::Convert,
+                K::DriverInvalidFunctionSelection,
+                Who::Environment,
+            ),
             D::DuplicateFunction { .. } | D::TooManyFunctions { .. } => {
                 at(Stage::Convert, K::DriverConvert, Who::Spec)
             }
@@ -256,6 +274,7 @@ pub(crate) struct Trace {
     corpus: Option<PathBuf>,
     pub(crate) work: Option<PathBuf>,
     pub(crate) harness: Option<PathBuf>,
+    pub(crate) planned_budget: Option<austen_lib::Budget>,
     pub(crate) effective_check_heap_ownership: Option<bool>,
     function: Option<String>,
     pub(crate) entropy: Option<austen_lib::driver::EntropySource>,
@@ -549,11 +568,14 @@ pub fn test(t: &TestArgs) -> Result<austen_lib::driver::Report, Error> {
         out.as_ref(),
     );
     if let Ok(report) = &out {
-        summarize(report, &doc, &t.stats, t.dsl_log_dir.as_deref());
+        summarize(report, &doc, t);
     }
     if let Some(path) = &t.report {
         match &out {
-            Ok(_) => report::write(path, &doc)?,
+            Ok(_) => {
+                report::write(path, &doc)?;
+                summary_row("report", &path.display().to_string());
+            }
             Err(_) => {
                 if let Err(w) = report::write(path, &doc) {
                     reporter.emit(|| {
@@ -626,6 +648,9 @@ fn run_mode(t: &TestArgs) -> observe::RunMode {
 }
 
 fn planned_budget(t: &TestArgs) -> Budget {
+    if t.function_duration_secs.is_some() {
+        return Budget::FunctionSeconds;
+    }
     match t.mode {
         TestMode::Build => Budget::Build,
         TestMode::SingleInput { .. } => Budget::None,
@@ -1496,24 +1521,58 @@ fn run_test(
     reporter: &observe::Reporter,
     cancel: &observe::Cancel,
 ) -> Result<austen_lib::driver::Report, Error> {
-    trace.function.clone_from(&t.function);
+    trace.function = t.function.as_ref().and_then(|selection| {
+        let mut names = austen_lib::spec::function_selection_names(selection);
+        let first = names.next()?;
+        names.all(|name| name == first).then(|| first.to_owned())
+    });
     validate_selected_coverage(t)?;
     let compile_cwd = (!t.cflags.is_empty())
         .then(|| absolute(Path::new(".")))
         .transpose()?;
     let spec = absolute(&t.spec)?;
     let target = t.target.as_ref().map(|t| absolute(t.path())).transpose()?;
-    let custom_generators = if t
+    let needs_custom_generators = t
         .schedule()
         .is_some_and(austen_lib::driver::uses_tree_generators)
-        && !t.ignore_custom_generators
-    {
+        && !t.ignore_custom_generators;
+    let sources = (needs_custom_generators
+        || t.function.is_some()
+        || t.function_duration_secs.is_some())
+    .then(|| austen_lib::driver::LoadedGeneratorSources::load_spec(&spec, t.function.as_deref()))
+    .transpose()
+    .map_err(austen_lib::driver::DriverError::from)?;
+    let function = match &sources {
+        Some(sources) => sources.function_selection().map(str::to_owned),
+        None => t.function.clone(),
+    };
+    let budget = t.schedule().map(|schedule| {
+        austen_lib::driver::campaign_budget(
+            schedule,
+            matches!(t.mode, TestMode::Build),
+            matches!(t.mode, TestMode::Replay { .. }),
+            t.mode.duration_secs(),
+            t.function_duration_secs.map(|seconds| {
+                (
+                    seconds,
+                    sources
+                        .as_ref()
+                        .expect("function timing resolved the specification")
+                        .selected_function_count(),
+                )
+            }),
+        )
+    });
+    trace.planned_budget = budget;
+    let custom_generators = if needs_custom_generators {
         Some(
-            austen_lib::driver::LoadedGeneratorSources::load(&spec, t.function.as_deref())
+            sources
+                .expect("tree generators loaded their specification")
+                .load_custom_generators()
                 .map_err(austen_lib::driver::DriverError::from)?,
         )
     } else {
-        None
+        sources
     };
     let custom_generator_identity = custom_generators
         .as_ref()
@@ -1585,7 +1644,7 @@ fn run_test(
         None => cache_dir().join("runs").join(run_key_with_options(
             &spec,
             target.as_deref(),
-            t.function.as_deref(),
+            function.as_deref(),
             t.pass_options,
             t.reported_max_generator_size(),
             t.reported_size_selector(),
@@ -1629,7 +1688,7 @@ fn run_test(
             work: work.clone(),
             engine: t.schedule().map(austen_lib::Schedule::canonical_engine),
             mode: run_mode(t),
-            budget_secs: t.mode.duration_secs(),
+            budget_secs: budget.and_then(austen_lib::Budget::campaign_seconds),
         })
     });
 
@@ -1739,8 +1798,9 @@ fn run_test(
                     check_heap_ownership: t.check_heap_ownership,
                     allow_unstable_addresses: t.allow_unstable_addresses,
                     no_coverage: t.no_coverage,
-                    function: t.function.as_deref(),
+                    function: function.as_deref(),
                     function_selector: t.reported_function_selector(),
+                    budget: budget.filter(|_| t.is_single_stage()),
                     max_generator_size: t.reported_max_generator_size(),
                     size_selector: t.reported_size_selector(),
                     generator_timeout: t.reported_generator_timeout(),
@@ -1844,13 +1904,11 @@ fn run_test(
     cfg.additional_protected_paths = cli_protected;
     cfg.stage_harnesses = stage_harnesses;
     cfg.duration_secs = t.mode.duration_secs();
+    cfg.function_duration_secs = t.function_duration_secs;
     cfg.corpus_snapshot_interval = t.corpus_snapshot_interval;
     match &t.mode {
         TestMode::Campaign { seed, record, .. } => {
             cfg.seed = *seed;
-            if t.descriptor().generic_seed && !t.output.verbosity.quiet {
-                eprintln!("Using seed: {seed}");
-            }
             cfg.record.clone_from(record);
         }
         TestMode::Build => cfg.build_only = true,
@@ -1866,7 +1924,7 @@ fn run_test(
             );
         }
     }
-    cfg.function.clone_from(&t.function);
+    cfg.function = function;
     cfg.dsl_log_dir.clone_from(&t.dsl_log_dir);
     cfg.pass_options = t.pass_options;
     cfg.function_selector = t.function_selector;
@@ -1879,6 +1937,9 @@ fn run_test(
     cfg.coverage_guards = built.coverage_guards;
     if t.mode.draws_entropy() && t.descriptor().generic_seed {
         trace.entropy = Some(austen_lib::driver::EntropySource::planned(&cfg));
+        if matches!(t.mode, TestMode::Campaign { .. }) {
+            eprintln!("Using seed: {}", cfg.seed);
+        }
     }
     cfg.cov_harness = cov_harness;
     cfg.crashes = t.crashes.clone().unwrap_or_else(|| work.join("crashes"));
@@ -1889,7 +1950,7 @@ fn run_test(
     cfg.shrink_harness = shrink_harness;
     cfg.suite_minimizer = suite_minimizer;
     let verbosity = t.output.verbosity;
-    cfg.tool_output = if verbosity.level >= 1 && !verbosity.quiet && !t.output.dynamic() {
+    cfg.tool_output = if verbosity.verbose() && !t.output.dynamic() {
         austen_lib::external::ToolOutput::Inherit
     } else {
         austen_lib::external::ToolOutput::Silence
@@ -1968,51 +2029,138 @@ fn cli_protected_paths(
     paths
 }
 
-fn summarize(
-    report: &austen_lib::driver::Report,
-    doc: &RunReport,
-    stats_blocks: &[args::StatBlock],
-    dsl_log_dir: Option<&Path>,
-) {
-    let post_note = || {
-        let k = report.campaign.findings.post_failed;
-        if k > 0 {
-            format!(
-                " ({k} postcondition violation{})",
-                if k == 1 { "" } else { "s" }
-            )
-        } else {
-            String::new()
+fn summarize(report: &austen_lib::driver::Report, doc: &RunReport, args: &TestArgs) {
+    use austen_lib::observe::report::FindingsUnit;
+
+    let verbosity = args.output.verbosity;
+    let verbose = verbosity.verbose();
+    let calls = report.campaign.tally.map(|tally| tally.dispatched);
+    let findings = doc.findings.as_ref();
+    let crashes = findings.map_or(0, |found| found.confirmed);
+    let crash_noun = match findings.map(|found| found.unit) {
+        Some(FindingsUnit::DistinctConfirmedInputs) => "confirmed crash input",
+        _ => "crashing execution",
+    };
+    let interrupted = doc.exit == EXIT_INTERRUPTED;
+    let building = doc.budget == Some(Budget::Build);
+    let status = if interrupted {
+        "Interrupted"
+    } else if building {
+        "Build completed"
+    } else {
+        "Completed"
+    };
+    let observation = if crashes > 0 {
+        render::counted(crashes as u64, crash_noun)
+    } else if building {
+        String::new()
+    } else {
+        match calls {
+            Some(0) => "no target calls".to_owned(),
+            None => "target calls unavailable".to_owned(),
+            Some(_) => "no crashes observed".to_owned(),
         }
     };
-    let corpus_note = || {
-        if let Some(kept) = &report.campaign.corpus
-            && kept.unique > 0
-        {
+    if verbose {
+        eprintln!();
+    }
+    if observation.is_empty() {
+        eprintln!("{status}");
+    } else {
+        eprintln!("{status} · {observation}");
+    }
+    if interrupted {
+        eprintln!("  Partial results");
+    }
+
+    if !building {
+        let post_failed = findings.map_or(0, |found| match found.unit {
+            FindingsUnit::DistinctConfirmedInputs => report
+                .campaign
+                .retained
+                .for_outcome(austen_lib::ArtifactOutcome::PostconditionFailing)
+                .count(),
+            FindingsUnit::CrashingExecutions => found.post_failed,
+        });
+        if post_failed > 0 {
             eprintln!(
-                "  corpus: {} distinct input{} in {}",
-                kept.unique,
-                if kept.unique == 1 { "" } else { "s" },
-                kept.dir.display(),
+                "  Including {}",
+                render::counted(post_failed as u64, "postcondition violation")
             );
         }
-    };
-    if report.stages.len() > 1 {
+    }
+
+    if let Some(input) = report
+        .campaign
+        .findings
+        .filed
+        .iter()
+        .find(|path| path.is_file())
+    {
+        eprintln!("  Saved input: {}", input.display());
+        if let Some(command) = finding_replay(report, doc, args, input) {
+            eprintln!("  Replay: {command}");
+        }
+    }
+
+    if !building {
+        if let Some(engine) = &doc.engine {
+            match &doc.function {
+                Some(function) => summary_row("engine", &format!("{engine} · {function}")),
+                None => summary_row("engine", engine),
+            }
+        }
+        let target_calls = calls.map_or_else(
+            || "unavailable".to_owned(),
+            |calls| render::counted(calls, "target call"),
+        );
+        if report.stages.is_empty() {
+            summary_row("calls", &target_calls);
+        } else {
+            let elapsed: std::time::Duration =
+                report.stages.iter().map(|stage| stage.elapsed).sum();
+            let seconds = if !elapsed.is_zero() && elapsed.as_secs_f64() < 0.1 {
+                "<0.1".to_owned()
+            } else {
+                format!("{:.1}", elapsed.as_secs_f64())
+            };
+            summary_row(
+                "calls",
+                &format!(
+                    "{target_calls} in {} s",
+                    seconds.strip_suffix(".0").unwrap_or(&seconds)
+                ),
+            );
+        }
+        if verbose && let Some(failures) = failure_summary(doc.inputs, doc.rejections.as_ref()) {
+            summary_row("failures", &failures);
+        }
+        if let Some(oracle) = &doc.oracle
+            && (oracle.pre_unsupported > 0 || oracle.post_unsupported > 0)
+        {
+            summary_row(
+                "oracle",
+                &format!(
+                    "{} precondition and {} postcondition judgments unavailable",
+                    render::count(oracle.pre_unsupported),
+                    render::count(oracle.post_unsupported),
+                ),
+            );
+        }
+        eprintln!("{}", coverage_summary(&report.coverage));
+    } else if let Some(harness) = &doc.harness {
+        eprintln!("  Harness: {}", harness.display());
+    }
+
+    let known = |n: Option<u64>| n.map_or_else(|| "?".to_owned(), render::count);
+    if verbose && report.stages.len() > 1 {
         for stage in &report.stages {
             let counts = match stage.campaign.as_ref() {
-                Some(campaign) => match (&campaign.internal, campaign.tally) {
-                    (Some(stats), _) => format!(
-                        "{} inputs, {} crashes",
-                        stats.inputs,
-                        campaign.findings.confirmed()
-                    ),
-                    (None, Some(tally)) => format!(
-                        "{} inputs seen, {} crashes",
-                        tally.seen,
-                        campaign.findings.confirmed()
-                    ),
-                    (None, None) => format!("{} crashes", campaign.findings.confirmed()),
-                },
+                Some(campaign) => format!(
+                    "{} target calls, {} crashes",
+                    known(campaign.tally.map(|tally| tally.dispatched)),
+                    render::count(campaign.findings.confirmed() as u64),
+                ),
                 None => "no report".to_string(),
             };
             eprintln!(
@@ -2024,59 +2172,30 @@ fn summarize(
             );
         }
     }
-    if let Some(stats) = &report.campaign.internal {
+    if verbose && let Some(outcome) = &report.campaign.external {
         eprintln!(
-            "done: {} inputs, {} crashes{}{}{}",
-            stats.inputs,
-            report.campaign.findings.confirmed(),
-            post_note(),
-            if stats.rejected > 0 {
-                format!(" ({} attempts rejected)", stats.rejected)
+            "  {}: {} inputs seen, {} selected",
+            if outcome.instrumented {
+                "Coverage-guided"
             } else {
-                String::new()
+                "Blind"
             },
-            doc.seed
-                .map_or_else(String::new, |seed| format!(", seed: {seed:016x}")),
+            known(outcome.tally.map(|tally| tally.seen)),
+            known(outcome.tally.map(|tally| tally.selected)),
         );
-        eprint!(
-            "{}",
-            statistics::render(doc.functions.as_deref(), stats_blocks, dsl_log_dir)
-        );
-        corpus_note();
-        eprintln!("{}", coverage_summary(&report.coverage));
-        return;
     }
-    let Some(outcome) = &report.campaign.external else {
-        corpus_note();
-        eprintln!("{}", coverage_summary(&report.coverage));
-        eprint!(
-            "{}",
-            statistics::render(doc.functions.as_deref(), stats_blocks, dsl_log_dir)
+    if verbose
+        && let Some(kept) = &report.campaign.corpus
+        && kept.unique > 0
+    {
+        eprintln!(
+            "  Corpus: {} distinct inputs in {}",
+            render::count(kept.unique as u64),
+            kept.dir.display()
         );
-        return;
-    };
-
-    let count = |n: Option<u64>| n.map_or_else(|| "?".to_string(), |n| n.to_string());
-    eprintln!(
-        "done ({}): {} inputs seen, {} selected, {} dispatched, {} crashes{}",
-        if outcome.instrumented {
-            "coverage-guided"
-        } else {
-            "blind"
-        },
-        count(outcome.tally.map(|t| t.seen)),
-        count(outcome.tally.map(|t| t.selected)),
-        count(outcome.tally.map(|t| t.dispatched)),
-        report.campaign.findings.confirmed(),
-        post_note(),
-    );
-    eprint!(
-        "{}",
-        statistics::render(doc.functions.as_deref(), stats_blocks, dsl_log_dir)
-    );
-    corpus_note();
+    }
     let found = &report.campaign.findings;
-    if found.artifacts != found.confirmed() {
+    if verbose && found.artifacts != found.confirmed() {
         eprintln!(
             "  from {} saved artifact{} ({} distinct, {} replayed{}: {})",
             found.artifacts,
@@ -2092,21 +2211,121 @@ fn summarize(
                 .join(", "),
         );
     }
-    eprintln!("{}", coverage_summary(&report.coverage));
+    eprint!(
+        "{}",
+        statistics::render(
+            doc.functions.as_deref(),
+            &args.stats,
+            args.dsl_log_dir.as_deref()
+        )
+    );
+}
+
+fn finding_replay(
+    report: &austen_lib::driver::Report,
+    doc: &RunReport,
+    args: &TestArgs,
+    input: &Path,
+) -> Option<String> {
+    use austen_lib::wire::{HEAP_BASE_ENV, HEAP_BYTES_ENV, HeapBase, heap_bytes};
+
+    let stage = report.stages.iter().find(|stage| {
+        stage
+            .campaign
+            .as_ref()
+            .is_some_and(|campaign| campaign.findings.filed.contains(input))
+    });
+    let harness = stage
+        .map(|stage| stage.harness.as_path())
+        .or(doc.harness.as_deref())?;
+    let script = harness::saved_run_script(harness, &doc.spec, args.pass_options)?;
+    let input = std::fs::canonicalize(input).ok()?;
+    let declared = std::env::var(HEAP_BASE_ENV).ok();
+    let base =
+        match HeapBase::configured(declared.as_deref(), args.allow_unstable_addresses).ok()? {
+            HeapBase::Required(base) => base,
+            HeapBase::Hint(_) | HeapBase::Kernel => return None,
+        };
+    let campaign = stage
+        .and_then(|stage| stage.campaign.as_ref())
+        .unwrap_or(&report.campaign);
+    let observed_heap = campaign.internal.as_ref().map(|stats| &stats.heap);
+    let bytes = observed_heap.map_or_else(
+        || heap_bytes(std::env::var(HEAP_BYTES_ENV).ok().as_deref()),
+        |heap| heap.size,
+    );
+    Some(format!(
+        "AUSTEN_DEBUG_CHILD=1 {HEAP_BASE_ENV}=0x{base:x} {HEAP_BYTES_ENV}={bytes} {} < {}",
+        harness::shell_line(
+            &script.display().to_string(),
+            &["--input=-".to_owned(), "--no-coverage".to_owned()],
+        ),
+        harness::shell_quote(&input.display().to_string()),
+    ))
+}
+
+const SUMMARY_LABEL: usize = 10;
+
+fn summary_row(label: &str, value: &str) {
+    eprintln!("  {label:<SUMMARY_LABEL$}{value}");
+}
+
+fn failure_summary(
+    inputs: Option<usize>,
+    rejections: Option<&std::collections::BTreeMap<String, u64>>,
+) -> Option<String> {
+    let inputs = inputs? as u64;
+    let mut reasons: Vec<(&str, u64)> = rejections
+        .into_iter()
+        .flatten()
+        .filter(|(reason, n)| reason.as_str() != "retries-exhausted" && **n > 0)
+        .map(|(reason, n)| (reason.as_str(), *n))
+        .collect();
+    let total: u64 = reasons.iter().map(|(_, n)| n).sum();
+    if total == 0 {
+        return None;
+    }
+    reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut shown = reasons
+        .iter()
+        .take(3)
+        .map(|(reason, n)| {
+            let percent = (*n as f64 * 100.0 / total as f64).round();
+            if percent < 1.0 {
+                format!("{reason} <1%")
+            } else {
+                format!("{reason} {percent:.0}%")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if reasons.len() > 3 {
+        shown.push_str(", …");
+    }
+    Some(format!(
+        "{} while generating {} · {shown}",
+        render::count(total),
+        render::counted(inputs, "input"),
+    ))
 }
 
 fn coverage_summary(outcome: &austen_lib::driver::CoverageOutcome) -> String {
     match outcome {
         austen_lib::driver::CoverageOutcome::Skipped(reason) => {
-            format!("  coverage: N/A ({reason})")
+            format!("  {:<SUMMARY_LABEL$}N/A ({reason})", "coverage")
         }
         austen_lib::driver::CoverageOutcome::Measured(coverage) => match coverage.sites() {
             Some(sites) => format!(
-                "  coverage: {} / {sites} instrumented blocks",
-                coverage.covered()
+                "  {:<SUMMARY_LABEL$}{} / {} instrumented blocks",
+                "coverage",
+                render::count(coverage.covered() as u64),
+                render::count(sites),
             ),
             None => {
-                "  coverage: N/A (evaluation binary reported no instrumented sites)".to_string()
+                format!(
+                    "  {:<SUMMARY_LABEL$}N/A (evaluation binary reported no instrumented sites)",
+                    "coverage"
+                )
             }
         },
     }

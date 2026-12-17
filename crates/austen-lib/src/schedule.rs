@@ -300,6 +300,7 @@ impl Schedule {
             },
             producer_options: stages.iter().any(|d| d.producer_options),
             max_array_length: stages.iter().any(|d| d.max_array_length),
+            exit_fast: self.is_single() && stages[0].exit_fast,
             coverage: CoveragePolicy {
                 observed_by_austen: stages.iter().any(|d| d.coverage.observed_by_austen),
                 can_run_blind: stages.iter().all(|d| d.coverage.can_run_blind),

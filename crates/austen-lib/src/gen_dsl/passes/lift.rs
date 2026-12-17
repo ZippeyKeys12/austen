@@ -79,15 +79,30 @@ impl LiftState<'_> {
     }
 
     fn charge_copies(&mut self, copies: usize, rest: &GenTerm) -> bool {
-        copies == 0 || (self.budget != 0 && self.charge(copies.saturating_mul(term_bytes(rest))))
+        charge_copies(&mut self.budget, copies, rest).is_some()
     }
 }
 
-pub(super) fn term_bytes(gt: &GenTerm) -> usize {
-    struct Counter(usize);
+pub(super) fn charge_copies(budget: &mut usize, copies: usize, term: &GenTerm) -> Option<usize> {
+    if copies == 0 {
+        return Some(0);
+    }
+    let cost = copies * term_bytes_at_most(term, *budget / copies)?;
+    *budget -= cost;
+    Some(cost)
+}
+
+fn term_bytes_at_most(gt: &GenTerm, limit: usize) -> Option<usize> {
+    struct Counter {
+        bytes: usize,
+        limit: usize,
+    }
     impl std::io::Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
+            self.bytes += bytes.len();
+            if self.bytes > self.limit {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
             Ok(bytes.len())
         }
 
@@ -95,9 +110,12 @@ pub(super) fn term_bytes(gt: &GenTerm) -> usize {
             Ok(())
         }
     }
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, gt).expect("counting serialization cannot fail");
-    counter.0
+    let mut counter = Counter { bytes: 0, limit };
+    match serde_json::to_writer(&mut counter, gt) {
+        Ok(()) => Some(counter.bytes),
+        Err(err) if err.is_io() => None,
+        Err(err) => unreachable!("counting serialization cannot fail: {err}"),
+    }
 }
 
 pub fn lift_implication(term: GenTerm) -> GenTerm {
@@ -142,10 +160,9 @@ fn lift_consequent_over(
         return GenTerm::assert(LogicalConstraint::T(it), rest);
     };
     if !state.path_pruning {
-        if state.budget == 0 {
+        let Some(cost) = known_cost.or_else(|| term_bytes_at_most(&rest, state.budget)) else {
             return GenTerm::assert(LogicalConstraint::T(it), rest);
-        }
-        let cost = known_cost.unwrap_or_else(|| term_bytes(&rest));
+        };
         if !state.charge(cost) {
             return GenTerm::assert(LogicalConstraint::T(it), rest);
         }

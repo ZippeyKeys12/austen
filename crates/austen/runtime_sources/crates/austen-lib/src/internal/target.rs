@@ -196,6 +196,7 @@ pub struct Harness {
     ran: usize,
     last_worker: Option<WorkerVerdict>,
     map: Option<(*mut u8, usize)>,
+    _stderr: Option<crate::observe::StderrGuard>,
 }
 
 #[derive(Clone, Copy)]
@@ -309,6 +310,7 @@ impl Harness {
             message: format!("creating {}: {e}", input_path.display()),
         })?;
 
+        let stderr = cfg.debug_child.then(|| cfg.reporter.inherit_stderr());
         let executor = ForkserverExecutor::builder()
             .program(cfg.harness)
             .input(InputLocation::StdIn {
@@ -385,6 +387,7 @@ impl Harness {
             ran: 0,
             last_worker: None,
             map: cfg.coverage.then_some((map, live_len)),
+            _stderr: stderr,
         })
     }
 
