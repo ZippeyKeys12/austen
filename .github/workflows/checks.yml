@@ -1,0 +1,42 @@
+# Build the workspace and run the public checks described in TESTING.md.
+name: checks
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: checks (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The minimum supported Rust version from Cargo.toml, and the latest stable release.
+        toolchain: ["1.93.1", stable]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            checks
+      - name: Build the workspace
+        run: cargo build --workspace --locked
+      - name: Run the public checks
+        run: cargo test --locked --manifest-path checks/Cargo.toml

@@ -6,6 +6,7 @@ AustenTest is a Rust reimplementation of [Bennet](https://zain-k-aamer.com/paper
 
 **[Start with the quickstart](guide/quickstart/README.md)**: run the supplied examples, find a postcondition failure, and replay it.
 The examples include ready-made JSON specifications, so no CN installation is needed.
+[Run the public checks](TESTING.md) to verify this checkout against the examples.
 
 - **Generate from specifications:** derive generators from specifications describing values, pointers, and owned memory.
 - **Check the original specifications:** evaluate `requires` before calling C and `ensures` after it returns.
@@ -121,20 +122,40 @@ austen test spec.json target.c --duration=30 --work=austen-run
 ```
 
 The sanity check reports potentially incomplete specifications without compiling or running the target.
-With `--duration=30`, all selected functions share 30 seconds of input generation and target execution.
-Building the harness, validating retained inputs, and reporting coverage take additional time.
+AustenTest builds a harness, generates inputs for thirty seconds, then validates retained inputs and reports coverage.
+Compilation and final analysis take additional time.
 Without a time budget, testing continues until you press Ctrl-C.
-Findings are saved under `austen-run/crashes/`.
 
-Use `--function-duration=30` instead to give each selected function 30 seconds in source order.
-Per-function budgets require a single tree engine or a chain such as `bennet/darcy`.
-Use `--strict-duration` to discard inputs that finish generating after the deadline.
+Give each function its own testing budget with `--function-duration`:
+
+```sh
+austen test spec.json target.c --function-duration=30 --work=austen-run
+```
+
+This gives each selected function its own thirty-second testing budget in source order, then moves to the next.
+The budget covers input generation and target execution; building and final analysis take additional time.
+Use `--function=name` to select one function or `--function=f,g` to select a subset.
+Selected functions run once each in source order, with their original dispatch IDs; omit the flag to test all functions.
+This option supports tree engines and single-stage tree-engine chains, including the default Bennet/Darcy chain.
+It accepts positive seconds or spans such as `2m` and excludes `--duration`, `--function-selector`, stage budgets, replay, and build-only runs.
+Generation is cooperative: a request already running may finish after its deadline.
+`--strict-duration` prevents executing that late input.
+Cancellation, fatal errors, and `--exit-fast` can end the campaign before every function spends its budget.
+In JSON reports, `budget: "function-seconds"` identifies this policy, `duration` is the nominal total across selected functions, and `provenance.configuration.function_duration_seconds` records each function's budget.
+
+The saved `run.sh` retains either time budget when you change selected functions.
+Changing engines retains `--duration` and drops the tree-only `--function-duration` default along with the saved producer settings.
+Pass `--duration` or `--function-duration` to replace it, including `--duration=0` for an unbounded rerun.
+An explicit stage budget, such as `--engine=bennet:30` or `--engine bennet:30`, also replaces the saved budget.
+An incompatible function selector requires a replacement budget; replay, exact-input, and build-only reruns omit the saved budget.
+
+Findings are saved under `austen-run/crashes/`.
 
 Common options:
 
 | Option | Purpose |
 | --- | --- |
-| `--function=f,g` | Select one or more functions by C name. Omit to test all functions. |
+| `--function=my_function` | Test one specified function by its original C name. |
 | `--seed=7` | Use a reproducible generator seed. Otherwise AustenTest chooses and prints one. |
 | `--max-generator-size=100` | Set the maximum test-case size for tree generators. |
 | `--cflag=-Iinclude --cflag=-O2` | Pass compiler arguments for a C-source target. |
@@ -169,10 +190,6 @@ An explicit chain without a discard limit moves on after 100 exhausted requests 
 Commas select separate timed stages.
 Later byte-mutating engines reuse retained non-crashing inputs as seeds.
 
-The saved `run.sh` keeps the time budget when you change the selected functions.
-Changing engines clears `--function-duration` but keeps `--duration`.
-Set a new duration or stage budget to override the saved one, or use `--duration=0` to run until interrupted.
-
 Radamsa requires Radamsa 0.7.
 AFL++ and honggfuzz require their executables and matching instrumentation tools or runtimes.
 libFuzzer requires Clang and its compiler-rt runtime.
@@ -185,10 +202,6 @@ Exact-input execution and specification sanity checking also work without engine
 A crash or failed postcondition is a finding.
 A false precondition rejects a candidate without calling C.
 An unsupported check is inconclusive.
-
-The summary shows target calls, testing time, coverage, and the generator seed when available.
-For reproducible findings, AustenTest prints the saved input path and replay command.
-
 After independent validation and replay, retained inputs are organized under the work directory:
 
 | Directory | Contents |
@@ -242,14 +255,19 @@ austen test spec.json target.c --duration=30 \
 
 `--report` writes a JSON summary of outcomes, coverage, effective configuration, and tool provenance.
 An interrupted run exits with status 130 and still writes its report.
-When `budget` is `"function-seconds"`, `duration` gives the total budget across selected functions.
-`provenance.configuration.function_duration_seconds` gives the budget per function.
-
 Progress and diagnostics go to stderr.
-The terminal shows elapsed time, the time budget, target calls, calls per second, and crashes.
-Only inputs that reach C count as target calls.
-Use `--progress=never` for plain lines, `-v` for more detail, or `-q` for just the summary and fatal errors.
-
+Preparation uses one concise line; final analysis announces the work it is doing.
+On a terminal, one changing status line during testing shows elapsed time and the budget,
+actual target calls, calls per second, and crashes.
+Generated candidates that never reach C do not count as target calls.
+Use `-v` for build and heap details, generation counters, and external-tool statistics; `-q` prints only the summary and fatal diagnostics.
+`--progress=never` uses plain lines, as redirected output does by default.
+The final summary prints the generator seed once in decimal when a seed was used.
+It leads with the result, followed by target calls and actual engine-stage duration, coverage,
+and the seed on separate lines. A saved crash input and its replay command appear directly
+below a finding when replay is available. Counts use digit grouping; corpus bookkeeping is
+available under `-v`. “Completed” describes the run finishing, rather than proving the target correct;
+zero target calls and unavailable oracle judgments remain explicit.
 `--events=events.jsonl` records structured lifecycle events.
 Use `--stats=all` for detailed generator statistics and `austen --help` for the complete option list.
 
@@ -271,7 +289,7 @@ macOS has forkserver limitations, and targets with tracked globals currently req
 Tree generators do not use observed coverage to steer generation.
 Delegated fuzzers use their own feedback loops.
 Top-level owned-array, datatype-valued, and mathematical-integer arbitrary draws are not currently supported by the producers.
-Finite maps support mathematical-integer indices when permissions specify both bounds.
+Finite maps can use mathematical-integer indices when their permissions supply both bounds.
 Darcy solver queries have time and memory limits.
 An unknown or cancelled query is a rejected candidate, never a proof.
 

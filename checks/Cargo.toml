@@ -1,0 +1,36 @@
+[package]
+name = "austen-checks"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93.1"
+license = "MIT"
+publish = false
+autotests = false
+
+# Build the examples and their tests against this checkout, independently of
+# the product workspace, its development features and the installed CLI.
+[workspace]
+
+[[bin]]
+name = "guide-cli"
+path = "../crates/austen/src/bin/austen.rs"
+test = false
+
+[[bin]]
+name = "guide-generator"
+path = "../guide/extension/src/main.rs"
+test = false
+
+[[test]]
+name = "guide"
+path = "tests/guide.rs"
+
+[dependencies]
+austen = { path = "../crates/austen" }
+austen-lib = { path = "../crates/austen-lib", features = ["driver"] }
+austen-zero-biased-example = { path = "../guide/extension" }
+
+[dev-dependencies]
+assert_cmd = "2"
+serde_json = "1"
+tempfile = "3"

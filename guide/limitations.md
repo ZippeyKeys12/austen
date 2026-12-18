@@ -65,6 +65,11 @@ Accessibility does not establish allocation bounds, lifetime, or absence of leak
 
 Generator and oracle support are separate capabilities.
 Unsupported specifications or expressions can prevent useful generation or leave checks inconclusive.
+When a branch of a specification always hits an unsupported expression or a structural error, such as an assignment with no known C type size, the tree generators skip it.
+Austen warns before testing and names the predicate or function, the guard, and the cause.
+Testing continues on the remaining branches. If pruning removes every base case of a recursive
+predicate, Austen can issue a branch warning and exit successfully with zero target calls because
+the remaining paths exhaust the recursion budget.
 Some arbitrary draws, including top-level owned arrays, datatype values, and mathematical integers, are not supported by the producers.
 Darcy's solver queries have resource limits; an unknown or cancelled query rejects a candidate and is not a proof.
 
