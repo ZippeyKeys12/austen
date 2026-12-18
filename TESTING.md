@@ -31,3 +31,19 @@ Austen can exit successfully after reporting a finding, so the tests read the JS
 
 The ownership example needs a 64-bit little-endian host and an available heap base at `0x40000000`.
 See the [platform and replay limitations](guide/limitations.md).
+
+## Input and specification checks
+
+| Suite | What it checks |
+| --- | --- |
+| [wire_roundtrip](crates/austen-lib/tests/wire_roundtrip.rs) | External bytes reach the target unchanged. The function selector, size and choice tape round-trip through the public input format. |
+| [seq_props](crates/austen-lib/tests/seq_props.rs) | Translating and reconstructing choice trees preserves draws across scopes, maps and recursive calls. Tree and tape validation agree on constraints. |
+| [ensures_required](crates/austen-lib/tests/ensures_required.rs) | The JSON reader rejects missing or null postconditions and accepts an explicit trivial postcondition. |
+
+The first two suites use proptest. To repeat a generated run with more cases and a fixed seed, use the following command.
+
+```sh
+PROPTEST_CASES=1024 PROPTEST_RNG_SEED=7 cargo test --locked --manifest-path checks/Cargo.toml --test seq_props
+```
+
+The [saved counterexamples](crates/austen-lib/tests/seq_props.proptest-regressions) are replayed before new cases.

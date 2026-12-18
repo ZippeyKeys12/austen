@@ -32,5 +32,21 @@ austen-zero-biased-example = { path = "../guide/extension" }
 
 [dev-dependencies]
 assert_cmd = "2"
+libafl = { version = "0.16.1", default-features = false }
+proptest = "1"
 serde_json = "1"
 tempfile = "3"
+
+# Share these test targets with the production workspace. Only the named
+# sources and their saved proptest regressions are included in the export.
+[[test]]
+name = "wire_roundtrip"
+path = "../crates/austen-lib/tests/wire_roundtrip.rs"
+
+[[test]]
+name = "seq_props"
+path = "../crates/austen-lib/tests/seq_props.rs"
+
+[[test]]
+name = "ensures_required"
+path = "../crates/austen-lib/tests/ensures_required.rs"
