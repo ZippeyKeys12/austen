@@ -148,13 +148,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "austen-bennet"
+version = "0.0.1"
+dependencies = [
+ "austen-lib",
+]
+
+[[package]]
 name = "austen-checks"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "austen",
+ "austen-bennet",
  "austen-harness",
  "austen-lib",
+ "austen-wickham",
  "austen-zero-biased-example",
  "libafl",
  "num-bigint",

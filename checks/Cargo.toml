@@ -32,7 +32,9 @@ austen-zero-biased-example = { path = "../guide/extension" }
 
 [dev-dependencies]
 assert_cmd = "2"
+austen-bennet = { path = "../crates/austen-bennet" }
 austen-harness = { path = "../crates/austen-harness" }
+austen-wickham = { path = "../crates/austen-wickham" }
 libafl = { version = "0.16.1", default-features = false }
 num-bigint = "0.4"
 proptest = "1"
@@ -54,9 +56,39 @@ name = "ensures_required"
 path = "../crates/austen-lib/tests/ensures_required.rs"
 
 [[test]]
+name = "sanity"
+path = "../crates/austen-lib/tests/sanity.rs"
+
+[[test]]
+name = "deep_terms"
+path = "../crates/austen-lib/tests/deep_terms.rs"
+
+[[test]]
+name = "generator_contract"
+path = "../crates/austen-lib/tests/generator_contract.rs"
+
+[[test]]
 name = "semantic_oracle"
 path = "../crates/austen-harness/tests/semantic_oracle.rs"
 
 [[test]]
 name = "quantified_extents"
 path = "../crates/austen-harness/tests/quantified_extents.rs"
+
+# Engine tests. Both engines have a `campaign_stats` test, so these target
+# names carry the engine.
+[[test]]
+name = "bennet_campaign_stats"
+path = "../crates/austen-bennet/tests/campaign_stats.rs"
+
+[[test]]
+name = "wickham_campaign_stats"
+path = "../crates/austen-wickham/tests/campaign_stats.rs"
+
+[[test]]
+name = "bennet_interruption"
+path = "../crates/austen-bennet/tests/interruption.rs"
+
+[[test]]
+name = "bennet_stack"
+path = "../crates/austen-bennet/tests/stack.rs"
