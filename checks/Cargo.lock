@@ -153,12 +153,27 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "austen",
+ "austen-harness",
  "austen-lib",
  "austen-zero-biased-example",
  "libafl",
+ "num-bigint",
  "proptest",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "austen-harness"
+version = "0.0.1"
+dependencies = [
+ "austen-lib",
+ "cc",
+ "libafl",
+ "libafl_bolts",
+ "libafl_targets",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

@@ -47,3 +47,13 @@ PROPTEST_CASES=1024 PROPTEST_RNG_SEED=7 cargo test --locked --manifest-path chec
 ```
 
 The [saved counterexamples](crates/austen-lib/tests/seq_props.proptest-regressions) are replayed before new cases.
+
+## Specification oracle
+
+These suites construct specifications and memory states directly in Rust.
+They exercise the harness's interpretation of the original preconditions and postconditions independently of input generation.
+
+| Suite | What it checks |
+| --- | --- |
+| [semantic_oracle](crates/austen-harness/tests/semantic_oracle.rs) | Virtual pre-state writes, ownership, release and post-state reads. The tests distinguish a failed assertion from an unsupported judgment or a memory adapter error. |
+| [quantified_extents](crates/austen-harness/tests/quantified_extents.rs) | Empty, overlapping, sparse and wrapping ranges. The tests check which bytes the oracle claims and which memory accesses it attempts. |

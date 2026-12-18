@@ -32,7 +32,9 @@ austen-zero-biased-example = { path = "../guide/extension" }
 
 [dev-dependencies]
 assert_cmd = "2"
+austen-harness = { path = "../crates/austen-harness" }
 libafl = { version = "0.16.1", default-features = false }
+num-bigint = "0.4"
 proptest = "1"
 serde_json = "1"
 tempfile = "3"
@@ -50,3 +52,11 @@ path = "../crates/austen-lib/tests/seq_props.rs"
 [[test]]
 name = "ensures_required"
 path = "../crates/austen-lib/tests/ensures_required.rs"
+
+[[test]]
+name = "semantic_oracle"
+path = "../crates/austen-harness/tests/semantic_oracle.rs"
+
+[[test]]
+name = "quantified_extents"
+path = "../crates/austen-harness/tests/quantified_extents.rs"
