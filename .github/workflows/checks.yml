@@ -1,4 +1,4 @@
-# Build the workspace and run the public checks described in TESTING.md.
+# Check formatting, build the workspace and run the public checks described in TESTING.md.
 name: checks
 
 on:
@@ -18,6 +18,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  format:
+    name: format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all --check
+          cargo fmt --all --check --manifest-path checks/Cargo.toml
+
   checks:
     name: checks (${{ matrix.toolchain }})
     runs-on: ubuntu-24.04

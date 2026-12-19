@@ -17,6 +17,16 @@ The [checks workspace](checks/Cargo.toml) builds the CLI and example generator f
 It has its own lockfile and is separate from the production packages.
 To run just one suite, append `--test` and its name to the command above.
 
+## Rust formatting
+
+The workflow also checks formatting with stable Rust and `rustfmt`.
+The second command covers the checks workspace and the local packages it depends on, including the guide extension.
+
+```sh
+cargo fmt --all --check
+cargo fmt --all --check --manifest-path checks/Cargo.toml
+```
+
 ## Guide examples
 
 The [guide tests](checks/tests/guide.rs) run the C targets in temporary directories with coverage disabled.
