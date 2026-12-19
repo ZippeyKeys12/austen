@@ -37,12 +37,15 @@ austen-harness = { path = "../crates/austen-harness" }
 austen-wickham = { path = "../crates/austen-wickham" }
 libafl = { version = "0.16.1", default-features = false }
 num-bigint = "0.4"
+num-rational = "0.4"
 proptest = "1"
 serde_json = "1"
+strum = "0.28"
 tempfile = "3"
 
 # Share these test targets with the production workspace. Only the named
-# sources and their saved proptest regressions are included in the export.
+# sources, their saved proptest regressions and the files listed under
+# `shared-files` are included in the export.
 [[test]]
 name = "wire_roundtrip"
 path = "../crates/austen-lib/tests/wire_roundtrip.rs"
@@ -68,6 +71,26 @@ name = "generator_contract"
 path = "../crates/austen-lib/tests/generator_contract.rs"
 
 [[test]]
+name = "eval_support"
+path = "../crates/austen-lib/tests/eval_support.rs"
+
+[[test]]
+name = "report_roundtrip"
+path = "../crates/austen-lib/tests/report_roundtrip.rs"
+
+[[test]]
+name = "list_segment"
+path = "../crates/austen-lib/tests/list_segment.rs"
+
+[[test]]
+name = "pointee_annotation"
+path = "../crates/austen-lib/tests/pointee_annotation.rs"
+
+[[test]]
+name = "owned_arrays"
+path = "../crates/austen-lib/tests/owned_arrays.rs"
+
+[[test]]
 name = "semantic_oracle"
 path = "../crates/austen-harness/tests/semantic_oracle.rs"
 
@@ -75,8 +98,8 @@ path = "../crates/austen-harness/tests/semantic_oracle.rs"
 name = "quantified_extents"
 path = "../crates/austen-harness/tests/quantified_extents.rs"
 
-# Engine tests. Both engines have a `campaign_stats` test, so these target
-# names carry the engine.
+# Engine tests. The engines share test names such as `campaign_stats`, so
+# these target names carry the engine.
 [[test]]
 name = "bennet_campaign_stats"
 path = "../crates/austen-bennet/tests/campaign_stats.rs"
@@ -92,3 +115,48 @@ path = "../crates/austen-bennet/tests/interruption.rs"
 [[test]]
 name = "bennet_stack"
 path = "../crates/austen-bennet/tests/stack.rs"
+
+[[test]]
+name = "bennet_linked_list"
+path = "../crates/austen-bennet/tests/linked_list.rs"
+
+[[test]]
+name = "bennet_aggregate_updates"
+path = "../crates/austen-bennet/tests/aggregate_updates.rs"
+
+[[test]]
+name = "bennet_path_pruning"
+path = "../crates/austen-bennet/tests/path_pruning.rs"
+
+[[test]]
+name = "bennet_sink_args"
+path = "../crates/austen-bennet/tests/sink_args.rs"
+
+[[test]]
+name = "wickham_agreement"
+path = "../crates/austen-wickham/tests/agreement.rs"
+
+[[test]]
+name = "wickham_guarded_choices"
+path = "../crates/austen-wickham/tests/guarded_choices.rs"
+
+[[test]]
+name = "wickham_linked_list"
+path = "../crates/austen-wickham/tests/linked_list.rs"
+
+[[test]]
+name = "wickham_singleton_casts"
+path = "../crates/austen-wickham/tests/singleton_casts.rs"
+
+[[test]]
+name = "wickham_sink_args"
+path = "../crates/austen-wickham/tests/sink_args.rs"
+
+# The helper modules and specifications the tests above compile or read.
+[package.metadata.austen]
+shared-files = [
+    "../crates/austen-bennet/tests/common/mod.rs",
+    "../crates/austen-wickham/tests/common/mod.rs",
+    "../fixtures/regressions/bool_objects/spec.json",
+    "../fixtures/specs/list.json",
+]

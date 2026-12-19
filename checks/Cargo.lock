@@ -167,8 +167,10 @@ dependencies = [
  "austen-zero-biased-example",
  "libafl",
  "num-bigint",
+ "num-rational",
  "proptest",
  "serde_json",
+ "strum",
  "tempfile",
 ]
 

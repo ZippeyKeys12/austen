@@ -1,0 +1,273 @@
+{
+  "filename": "",
+  "next_sym": 201,
+  "types": [
+    {
+      "name": "List",
+      "tag": {
+        "name": "List",
+        "num": 40
+      },
+      "fields": [
+        {
+          "name": "value",
+          "type": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          }
+        },
+        {
+          "name": "next",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "named",
+              "name": "List"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "predicates": [
+    {
+      "name": {
+        "name": "IntList",
+        "num": 100
+      },
+      "pointer": {
+        "name": "p",
+        "num": 1
+      },
+      "iargs": [],
+      "oarg": { "Loc": null },
+      "clauses": [
+        {
+          "guard": {
+            "term": {
+              "Binop": [
+                "Eq",
+                {
+                  "term": {
+                    "Sym": {
+                      "name": "p",
+                      "num": 1
+                    }
+                  },
+                  "bt": { "Loc": null }
+                },
+                {
+                  "term": {
+                    "Const": "Null"
+                  },
+                  "bt": { "Loc": null }
+                }
+              ]
+            },
+            "bt": "Bool"
+          },
+          "packing_ft": {
+            "I": {
+              "term": {
+                "Sym": {
+                  "name": "p",
+                  "num": 1
+                }
+              },
+              "bt": { "Loc": null }
+            }
+          }
+        },
+        {
+          "guard": {
+            "term": {
+              "Const": {
+                "Bool": true
+              }
+            },
+            "bt": "Bool"
+          },
+          "packing_ft": {
+            "Resource": [
+              [
+                {
+                  "name": "H",
+                  "num": 4
+                },
+                [
+                  {
+                    "P": {
+                      "name": {
+                        "Owned": [
+                          {
+                            "Struct": {
+                              "name": "List",
+                              "num": 40
+                            }
+                          },
+                          "Init"
+                        ]
+                      },
+                      "pointer": {
+                        "term": {
+                          "Sym": {
+                            "name": "p",
+                            "num": 1
+                          }
+                        },
+                        "bt": { "Loc": null }
+                      },
+                      "iargs": []
+                    }
+                  },
+                  {
+                    "Struct": {
+                      "name": "List",
+                      "num": 40
+                    }
+                  }
+                ]
+              ],
+              {
+                "Resource": [
+                  [
+                    {
+                      "name": "tail",
+                      "num": 5
+                    },
+                    [
+                      {
+                        "P": {
+                          "name": {
+                            "PName": {
+                              "name": "IntList",
+                              "num": 100
+                            }
+                          },
+                          "pointer": {
+                            "term": {
+                              "StructMember": [
+                                {
+                                  "term": {
+                                    "Sym": {
+                                      "name": "H",
+                                      "num": 4
+                                    }
+                                  },
+                                  "bt": {
+                                    "Struct": {
+                                      "name": "List",
+                                      "num": 40
+                                    }
+                                  }
+                                },
+                                "next"
+                              ]
+                            },
+                            "bt": { "Loc": null }
+                          },
+                          "iargs": []
+                        }
+                      },
+                      { "Loc": null }
+                    ]
+                  ],
+                  {
+                    "I": {
+                      "term": {
+                        "Sym": {
+                          "name": "p",
+                          "num": 1
+                        }
+                      },
+                      "bt": { "Loc": null }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "lboom",
+      "params": [
+        {
+          "name": "p",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "named",
+              "name": "List"
+            }
+          }
+        }
+      ],
+      "return": {
+        "kind": "void"
+      },
+      "internal": {
+        "Computational": [
+          [
+            {
+              "name": "p",
+              "num": 10
+            },
+            { "Loc": null }
+          ],
+          {
+            "L": {
+              "Resource": [
+                [
+                  {
+                    "name": "l",
+                    "num": 11
+                  },
+                  [
+                    {
+                      "P": {
+                        "name": {
+                          "PName": {
+                            "name": "IntList",
+                            "num": 100
+                          }
+                        },
+                        "pointer": {
+                          "term": {
+                            "Sym": {
+                              "name": "p",
+                              "num": 10
+                            }
+                          },
+                          "bt": { "Loc": null }
+                        },
+                        "iargs": []
+                      }
+                    },
+                    { "Loc": null }
+                  ]
+                ],
+                {
+                  "I": null
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "ensures": {
+        "var": [ { "name": "return", "num": 200 }, "Unit" ],
+        "body": {
+          "Constraint": [
+            { "T": { "term": { "Const": { "Bool": true } }, "bt": "Bool" } },
+            { "I": null }
+          ]
+        }
+      }
+    }
+  ]
+}

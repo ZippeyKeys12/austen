@@ -1,0 +1,146 @@
+{
+  "filename": "flag_at.c",
+  "next_sym": 100,
+  "types": [
+    {
+      "name": "Flags",
+      "tag": {"name": "Flags", "num": 50},
+      "fields": [
+        {"name": "tag", "type": {"kind": "int", "bits": 8, "signed": false}},
+        {"name": "enabled", "type": {"kind": "bool"}},
+        {"name": "bits", "type": {"kind": "array", "element": {"kind": "bool"}, "length": 2}}
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "flag_at",
+      "params": [{"name": "p", "type": {"kind": "pointer", "pointee": {"kind": "named", "name": "Flags"}}}],
+      "return": {"kind": "bool"},
+      "internal": {
+        "Computational": [
+          [{"name": "p", "num": 10}, {"Loc": null}],
+          {
+            "L": {
+              "Resource": [
+                [
+                  {"name": "before", "num": 20},
+                  [
+                    {
+                      "P": {
+                        "name": {"Owned": [{"Struct": {"name": "Flags", "num": 50}}, "Init"]},
+                        "pointer": {"term": {"Sym": {"name": "p", "num": 10}}, "bt": {"Loc": null}},
+                        "iargs": []
+                      }
+                    },
+                    {"Struct": {"name": "Flags", "num": 50}}
+                  ]
+                ],
+                {
+                  "Constraint": [
+                    {
+                      "T": {
+                        "term": {
+                          "StructMember": [
+                            {
+                              "term": {"Sym": {"name": "before", "num": 20}},
+                              "bt": {"Struct": {"name": "Flags", "num": 50}}
+                            },
+                            "enabled"
+                          ]
+                        },
+                        "bt": "Bool"
+                      }
+                    },
+                    {"I": null}
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "ensures": {
+        "var": [{"name": "return", "num": 99}, "Bool"],
+        "body": {
+          "Resource": [
+            [
+              {"name": "after", "num": 21},
+              [
+                {
+                  "P": {
+                    "name": {"Owned": [{"Struct": {"name": "Flags", "num": 50}}, "Init"]},
+                    "pointer": {"term": {"Sym": {"name": "p", "num": 10}}, "bt": {"Loc": null}},
+                    "iargs": []
+                  }
+                },
+                {"Struct": {"name": "Flags", "num": 50}}
+              ]
+            ],
+            {
+              "Constraint": [
+                {
+                  "T": {
+                    "term": {
+                      "Binop": [
+                        "Eq",
+                        {
+                          "term": {"Sym": {"name": "before", "num": 20}},
+                          "bt": {"Struct": {"name": "Flags", "num": 50}}
+                        },
+                        {
+                          "term": {"Sym": {"name": "after", "num": 21}},
+                          "bt": {"Struct": {"name": "Flags", "num": 50}}
+                        }
+                      ]
+                    },
+                    "bt": "Bool"
+                  }
+                },
+                {
+                  "Constraint": [
+                    {
+                      "T": {
+                        "term": {
+                          "Binop": [
+                            "Eq",
+                            {"term": {"Sym": {"name": "return", "num": 99}}, "bt": "Bool"},
+                            {
+                              "term": {
+                                "MapGet": [
+                                  {
+                                    "term": {
+                                      "StructMember": [
+                                        {
+                                          "term": {"Sym": {"name": "before", "num": 20}},
+                                          "bt": {"Struct": {"name": "Flags", "num": 50}}
+                                        },
+                                        "bits"
+                                      ]
+                                    },
+                                    "bt": {"Map": [{"Bits": ["Unsigned", 64]}, "Bool"]}
+                                  },
+                                  {
+                                    "term": {"Const": {"Bits": [["Unsigned", 64], [0, []]]}},
+                                    "bt": {"Bits": ["Unsigned", 64]}
+                                  }
+                                ]
+                              },
+                              "bt": "Bool"
+                            }
+                          ]
+                        },
+                        "bt": "Bool"
+                      }
+                    },
+                    {"I": null}
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -60,6 +60,24 @@ PROPTEST_CASES=1024 PROPTEST_RNG_SEED=7 cargo test --locked --manifest-path chec
 
 The [saved counterexamples](crates/austen-lib/tests/seq_props.proptest-regressions) are replayed before new cases.
 
+## Conversion and evaluation
+
+These suites convert specifications into generator definitions and compare the result with definitions written out in Rust.
+Three of them read a JSON specification under `fixtures/`.
+
+| Suite | What it checks |
+| --- | --- |
+| [list_segment](crates/austen-lib/tests/list_segment.rs) | A recursive linked-list predicate converts to the expected generator definitions term for term, including sizes, scopes and heap bounds. The tests cover argument and return pruning, inlining, recursion detection and the errors reported for a missing, uninterpreted or malformed predicate. The [list specification](fixtures/specs/list.json) converts to the same definitions. |
+| [pointee_annotation](crates/austen-lib/tests/pointee_annotation.rs) | In the converted list specification, each pointer draw carries the C type it must point to, including a pointer reached through a struct member. Annotating twice changes nothing. |
+| [owned_arrays](crates/austen-lib/tests/owned_arrays.rs) | Owned arrays keep their extent, element order, nesting, struct padding and stride through conversion and the input format. An array without an extent stays unsupported. Boolean members and elements keep their one-bit values, including in a [specification with `_Bool` objects](fixtures/regressions/bool_objects/spec.json). |
+| [eval_support](crates/austen-lib/tests/eval_support.rs) | Every kind of term, constant and binary operator is classified by whether the evaluator reduces it and which table it needs: struct layouts, logical functions or datatypes. The classification has no default case, so a new kind fails to compile until it is classified. The static analysis of terms that cannot evaluate agrees with the evaluator. |
+
+## Reports
+
+| Suite | What it checks |
+| --- | --- |
+| [report_roundtrip](crates/austen-lib/tests/report_roundtrip.rs) | Each kind of run report serializes with exactly its documented keys, at the top level and in every nested block, and deserializes to the same value. Reports written before a field was added still load. The schema version is 1. |
+
 ## Specification oracle
 
 These suites construct specifications and memory states directly in Rust.
@@ -74,7 +92,8 @@ They exercise the harness's interpretation of the original preconditions and pos
 
 The first suite covers the interface through which any source supplies a campaign's inputs.
 The others call the Bennet and Wickham engine crates directly and do not depend on the engine features of the CLI.
-They build small generator definitions in Rust and use fixed seeds.
+They use fixed seeds, and either build small generator definitions in Rust or convert a specification.
+A tree that an engine accepts must also pass the checks made on an input when it is read back: it validates, becomes a choice tape, and that tape reconstructs the same tree.
 
 | Suite | What it checks |
 | --- | --- |
@@ -82,3 +101,10 @@ They build small generator definitions in Rust and use fixed seeds.
 | [bennet_campaign_stats](crates/austen-bennet/tests/campaign_stats.rs), [wickham_campaign_stats](crates/austen-wickham/tests/campaign_stats.rs) | Each request reports its own passes and failures per generator site, including sites in called generators. The owned byte count is kept after an accepted input and cleared after a failure. |
 | [bennet_interruption](crates/austen-bennet/tests/interruption.rs) | A stop request abandons an attempt without counting a rejection or exhausting retries, and returns borrowed entropy to its caller. A stop that is never requested changes no tree, draw or rejection total. |
 | [bennet_stack](crates/austen-bennet/tests/stack.rs) | Deeply recursive generator calls run on a 1 MiB stack. The call depth guard rejects before that stack is exhausted. |
+| [wickham_agreement](crates/austen-wickham/tests/agreement.rs) | Every tree Wickham accepts passes those checks, for scalar draws, scopes, conditionals, calls, maps, pointers, assignments and recursion. A generator that recurses without a base case ends by its size budget, and a generation deadline discards the request and is counted. |
+| [bennet_linked_list](crates/austen-bennet/tests/linked_list.rs), [wickham_linked_list](crates/austen-wickham/tests/linked_list.rs) | Each engine builds linked lists from the converted list predicate, and every list passes those checks. Bennet reaches five nodes and repairs a failed allocation without spending its backtrack budget. For Wickham, node writes chain without overlapping, the heap size bounds the list length, and one seed always gives one tree. |
+| [bennet_sink_args](crates/austen-bennet/tests/sink_args.rs), [wickham_sink_args](crates/austen-wickham/tests/sink_args.rs) | Sinking a pointer argument into the list generator specializes only the definitions an engine runs. Every tree produced from them still passes the checks against the unchanged definitions used to read inputs. |
+| [bennet_path_pruning](crates/austen-bennet/tests/path_pruning.rs) | Pruning and lifting constraints keeps exactly the trees the original generator accepts. The tests enumerate every Boolean input stream instead of sampling seeds. |
+| [bennet_aggregate_updates](crates/austen-bennet/tests/aggregate_updates.rs) | Struct updates simplified only in the definitions an engine runs still parse to the same value through the definitions used to read inputs. |
+| [wickham_guarded_choices](crates/austen-wickham/tests/guarded_choices.rs) | A choice whose alternatives are guarded by the inputs is decided from those inputs, so no attempt is spent on an alternative they rule out. The alternatives reached are exactly the ones the guards admit. |
+| [wickham_singleton_casts](crates/austen-wickham/tests/singleton_casts.rs) | Specializing an equality through an integer cast keeps the original constraints. A widening with no preimage produces no tree, and a narrowing keeps the preimage that another constraint selects. |
