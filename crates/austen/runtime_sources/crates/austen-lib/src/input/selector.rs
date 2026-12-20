@@ -82,8 +82,8 @@ pub struct RoundRobinFunctionSelector {
 
 impl FunctionSelector for RoundRobinFunctionSelector {
     fn select(&mut self, count: NonZeroUsize, _rng: &mut dyn Rng) -> usize {
-        let selected = self.next % count.get();
-        self.next = (selected + 1) % count.get();
+        let selected = self.next % count;
+        self.next = (selected + 1) % count;
         selected
     }
 }

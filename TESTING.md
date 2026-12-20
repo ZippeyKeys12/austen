@@ -27,6 +27,25 @@ cargo fmt --all --check
 cargo fmt --all --check --manifest-path checks/Cargo.toml
 ```
 
+## Local Rust checks
+
+With [just](https://just.systems/) installed, run `just format-check` to check the same workspaces and `just format` to apply formatting.
+`just test` runs the locked public test command above.
+With [uv](https://docs.astral.sh/uv/) installed, `just pytest` tests the feature selection script.
+The workflow's lint job runs `just lint` and `just pytest` with stable Rust.
+
+For `just lint`, install stable Rust with Clippy and rustfmt, uv and the [native build prerequisites](guide/installation.md), including Z3 for Darcy.
+The recipes can also run individually.
+
+| Recipe | Scope |
+| --- | --- |
+| `just cargo-lint` | Clippy on all targets with all engine adapters, then the checks and guide workspaces. |
+| `just rustdoc-lint` | Treat rustdoc warnings as errors for all workspace crates, including private items. |
+| `just lint-features` | Check each package with no features and then one feature at a time, first for libraries and binaries and then for all targets. |
+
+Use `just lint-features --list` to inspect the selection or `just lint-features -p austen-lib` for one package.
+Features that download and build native tools require an explicit `--provisioning`.
+
 ## Guide examples
 
 The [guide tests](checks/tests/guide.rs) run the C targets in temporary directories with coverage disabled.

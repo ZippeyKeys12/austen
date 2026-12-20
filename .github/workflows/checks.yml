@@ -1,4 +1,4 @@
-# Check formatting, build the workspace and run the public checks described in TESTING.md.
+# Check formatting, lint, build the workspace and run the public checks described in TESTING.md.
 name: checks
 
 on:
@@ -31,6 +31,47 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo fmt --all --check --manifest-path checks/Cargo.toml
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: astral-sh/setup-uv@v7
+      # Darcy finds Z3 through pkg-config, and the release archive has no z3.pc.
+      # Clippy and rustdoc do not link, so the job sets no library search path.
+      - name: Install the Z3 release the Dockerfile pins
+        run: |
+          version="$(sed -n 's/^ARG Z3_VERSION=//p' Dockerfile)"
+          archive="z3-${version}-x64-glibc-2.39"
+          curl -fsSL -o "$RUNNER_TEMP/z3.zip" "https://github.com/Z3Prover/z3/releases/download/z3-${version}/${archive}.zip"
+          unzip -q "$RUNNER_TEMP/z3.zip" -d "$RUNNER_TEMP"
+          prefix="$RUNNER_TEMP/$archive"
+          printf '%s\n' \
+            'Name: z3' \
+            'Description: The Z3 Theorem Prover' \
+            "Version: ${version}" \
+            "Libs: -L$prefix/bin -lz3" \
+            "Cflags: -I$prefix/include" \
+            > "$prefix/z3.pc"
+          echo "PKG_CONFIG_PATH=$prefix" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            checks
+            guide/extension
+      - name: Test the feature selection
+        run: just pytest
+      - name: Run the lint recipes
+        run: just lint
 
   checks:
     name: checks (${{ matrix.toolchain }})

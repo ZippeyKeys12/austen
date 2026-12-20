@@ -67,7 +67,7 @@ impl Congruence {
 
     pub fn shifted_down(self, bytes: u64) -> Self {
         Self {
-            residue: self.sub(self.residue, bytes % self.modulus.get()),
+            residue: self.sub(self.residue, bytes % self.modulus),
             ..self
         }
     }
