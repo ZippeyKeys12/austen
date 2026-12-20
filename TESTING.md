@@ -61,6 +61,22 @@ Austen can exit successfully after reporting a finding, so the tests read the JS
 The ownership example needs a 64-bit little-endian host and an available heap base at `0x40000000`.
 See the [platform and replay limitations](guide/limitations.md).
 
+## Documentation and Python checks
+
+With [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer, run the following from the repository root.
+The Markdown check validates local links, images, heading anchors and links back into this repository.
+The remaining commands check the Python tooling that ships with the source.
+
+```sh
+uv run --locked python scripts/check_markdown.py
+uv run --locked ruff format --check
+uv run --locked ruff check
+uv run --locked ty check
+uv run --locked pytest
+```
+
+To apply Python formatting, run `uv run --locked ruff format`. These commands are independent of the Rust build.
+
 ## Input and specification checks
 
 | Suite | What it checks |
