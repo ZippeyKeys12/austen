@@ -19,6 +19,10 @@ build:
 test:
     cargo test --locked --manifest-path checks/Cargo.toml
 
+# Include the solver-backed suites, which need Z3
+test-smt:
+    cargo test --locked --manifest-path checks/Cargo.toml --features smt
+
 pytest:
     {{uv_run}} --with pytest python -m pytest checks
 

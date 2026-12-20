@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5dfeb46535bc9efc03d88a43189825b72c15ca3d07c4045eedb030fc9574ec77 # shrinks to t = IndexTerm { term: Cast(Bits(Unsigned, 8), IndexTerm { term: MemberShift(IndexTerm { term: Const(Null), bt: Loc(None) }, Sym { name: Some("List"), num: 30 }, Id("value")), bt: Loc(None) }), bt: Bits(Unsigned, 8) }

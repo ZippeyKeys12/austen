@@ -43,11 +43,17 @@ test = false
 name = "guide"
 path = "tests/guide.rs"
 
+# Keep the standard checks usable without a native solver.
+[features]
+smt = ["austen-lib/smt", "dep:austen-darcy", "dep:z3"]
+
 [dependencies]
 austen = { path = "../crates/austen" }
 austen-harness = { path = "../crates/austen-harness" }
 austen-lib = { path = "../crates/austen-lib", features = ["driver"] }
 austen-zero-biased-example = { path = "../guide/extension" }
+austen-darcy = { path = "../crates/austen-darcy", optional = true }
+z3 = { version = "=0.21.0", optional = true }
 
 [dev-dependencies]
 assert_cmd = "2"
@@ -220,6 +226,92 @@ path = "../crates/austen-wickham/tests/singleton_casts.rs"
 name = "wickham_sink_args"
 path = "../crates/austen-wickham/tests/sink_args.rs"
 
+# Solver-backed suites run only with --features smt.
+[[test]]
+name = "smt_checked"
+path = "../crates/austen-lib/tests/smt_checked.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_pruning"
+path = "../crates/austen-bennet/tests/smt_pruning.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "input_defaults"
+path = "../crates/austen-darcy/tests/input_defaults.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "query_contexts"
+path = "../crates/austen-darcy/tests/query_contexts.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "query_defaults"
+path = "../crates/austen-darcy/tests/query_defaults.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "solve_bounds"
+path = "../crates/austen-darcy/tests/solve_bounds.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_aggregates"
+path = "../crates/austen-darcy/tests/smt_aggregates.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_binders"
+path = "../crates/austen-darcy/tests/smt_binders.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_datatypes"
+path = "../crates/austen-darcy/tests/smt_datatypes.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_differential"
+path = "../crates/austen-darcy/tests/smt_differential.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_functions"
+path = "../crates/austen-darcy/tests/smt_functions.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_layout"
+path = "../crates/austen-darcy/tests/smt_layout.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_model"
+path = "../crates/austen-darcy/tests/smt_model.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_pointers"
+path = "../crates/austen-darcy/tests/smt_pointers.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_scalars"
+path = "../crates/austen-darcy/tests/smt_scalars.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_soundness"
+path = "../crates/austen-darcy/tests/smt_soundness.rs"
+required-features = ["smt"]
+
+[[test]]
+name = "smt_support"
+path = "../crates/austen-darcy/tests/smt_support.rs"
+required-features = ["smt"]
+
 # The test helper modules and specifications the tests above compile or read.
 [package.metadata.austen]
 shared-files = [
@@ -229,6 +321,9 @@ shared-files = [
     "../crates/austen-harness/tests/echo/mod.rs",
     "../crates/austen-harness/tests/parsing/mod.rs",
     "../crates/austen-wickham/tests/common/mod.rs",
+    "../crates/austen-darcy/tests/common/mod.rs",
+    "../crates/austen-darcy/tests/common/soundness.rs",
+    "../crates/austen-darcy/tests/common/terms.rs",
     "../fixtures/regressions/bool_objects/spec.json",
     "../fixtures/specs/list.json",
 ]

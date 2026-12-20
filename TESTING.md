@@ -30,7 +30,7 @@ cargo fmt --all --check --manifest-path checks/Cargo.toml
 ## Local Rust checks
 
 With [just](https://just.systems/) installed, run `just format-check` to check the same workspaces and `just format` to apply formatting.
-`just test` runs the locked test command above.
+`just test` runs the locked test command above, and `just test-smt` adds the [solver tests](#optional-solver-tests).
 With [uv](https://docs.astral.sh/uv/) installed, `just pytest` tests the feature selection script.
 The workflow's lint job runs `just lint` and `just pytest` with stable Rust.
 
@@ -94,6 +94,22 @@ PROPTEST_CASES=1024 PROPTEST_RNG_SEED=7 cargo test --locked --manifest-path chec
 ```
 
 The [saved counterexamples](crates/austen-lib/tests/seq_props.proptest-regressions) are replayed before new cases.
+
+## Optional solver tests
+
+Install the [Z3 build prerequisites](guide/installation.md) and enable the `smt` feature to include the solver-backed suites.
+
+```sh
+cargo test --locked --manifest-path checks/Cargo.toml --features smt
+```
+
+The workflow's solver job runs the command above with stable Rust and the Z3 release the [Dockerfile](Dockerfile) pins.
+The default command needs no Z3 installation.
+
+The [differential tests](crates/austen-darcy/tests/smt_differential.rs) compare the concrete evaluator with decoded Z3 models.
+The [soundness tests](crates/austen-darcy/tests/smt_soundness.rs) check evaluation and partial evaluation over free variables.
+Other suites cover the values and definedness of translated terms, solver limits, universal input defaults, model decoding, pointer encodings and preservation of feasible choices by SMT pruning.
+Use `--test smt_checked` or another test name with the same feature to run a single suite.
 
 ## Conversion and evaluation
 

@@ -161,6 +161,7 @@ dependencies = [
  "assert_cmd",
  "austen",
  "austen-bennet",
+ "austen-darcy",
  "austen-harness",
  "austen-lib",
  "austen-wickham",
@@ -173,6 +174,19 @@ dependencies = [
  "serde_json",
  "strum",
  "tempfile",
+ "z3",
+]
+
+[[package]]
+name = "austen-darcy"
+version = "0.0.1"
+dependencies = [
+ "austen-bennet",
+ "austen-lib",
+ "num-bigint",
+ "thiserror",
+ "tracing",
+ "z3",
 ]
 
 [[package]]
@@ -212,6 +226,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "z3",
 ]
 
 [[package]]
@@ -1397,6 +1412,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
 name = "portable-atomic"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2453,6 +2474,25 @@ name = "xxhash-rust"
 version = "0.8.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aee1b19627c7c60102ab80d3a9cbe18de90bfe03bfa6c3715447681f0e8c8af6"
+
+[[package]]
+name = "z3"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08975512fd325de2a15eede8ed293b2189c745e0770886fae2b30ae229c5b886"
+dependencies = [
+ "log",
+ "z3-sys",
+]
+
+[[package]]
+name = "z3-sys"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96975839f50a909f6ec19671e5c06d7f0d6fc67287a120e1b010c5f8d91944d6"
+dependencies = [
+ "pkg-config",
+]
 
 [[package]]
 name = "zerocopy"
