@@ -16,7 +16,6 @@ exclude = [
     "tests.rs",
     "*_tests.rs",
     "*_test_support.rs",
-    "src/bin/*-test-*.rs",
     "*.md",
     "!README.md",
 ]

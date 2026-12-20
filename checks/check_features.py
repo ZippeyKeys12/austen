@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 #: The two target selections each configuration is linted under. Without
 #: `--all-targets` Cargo leaves dev-dependencies out of feature resolution,
-#: which is the only way to see `austen-lib` without the features its own
-#: tests enable through a self dev-dependency.
+#: which is the only way to see a package without the features its own tests
+#: enable through a self dev-dependency.
 TARGET_SELECTIONS = ((), ("--all-targets",))
 
 

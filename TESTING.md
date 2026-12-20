@@ -1,6 +1,6 @@
 # Testing Austen
 
-From the repository root, run the public checks with one command.
+From the repository root, run the checks with one command.
 
 ```sh
 cargo test --locked --manifest-path checks/Cargo.toml
@@ -30,7 +30,7 @@ cargo fmt --all --check --manifest-path checks/Cargo.toml
 ## Local Rust checks
 
 With [just](https://just.systems/) installed, run `just format-check` to check the same workspaces and `just format` to apply formatting.
-`just test` runs the locked public test command above.
+`just test` runs the locked test command above.
 With [uv](https://docs.astral.sh/uv/) installed, `just pytest` tests the feature selection script.
 The workflow's lint job runs `just lint` and `just pytest` with stable Rust.
 
@@ -96,6 +96,18 @@ Three of them read a JSON specification under `fixtures/`.
 | Suite | What it checks |
 | --- | --- |
 | [report_roundtrip](crates/austen-lib/tests/report_roundtrip.rs) | Each kind of run report serializes with exactly its documented keys, at the top level and in every nested block, and deserializes to the same value. Reports written before a field was added still load. The schema version is 1. |
+
+## Harness processes
+
+The checks build the empty harness and two single-target executables. One target returns its argument and the other aborts so the campaign can observe a failing call.
+These tests use Unix processes and shared memory. They need no external fuzzing tools.
+
+| Suites | What they check |
+| --- | --- |
+| [wire_echo](crates/austen-harness/tests/wire_echo.rs), [parse_echo](crates/austen-harness/tests/parse_echo.rs), [tape_echo](crates/austen-harness/tests/tape_echo.rs), [post_echo](crates/austen-harness/tests/post_echo.rs) | A child process decodes the same arguments, writes, bindings and postcondition plan as the driver. |
+| [heap_base](crates/austen-harness/tests/heap_base.rs), [mode](crates/austen-harness/tests/mode.rs), [tally_accumulates](crates/austen-harness/tests/tally_accumulates.rs) | Processes agree on heap placement, reject conflicting modes and accumulate counters across runs. |
+| [forkserver_protocol](crates/austen-harness/tests/forkserver_protocol.rs), [forkserver_direct_race](crates/austen-harness/tests/forkserver_direct_race.rs) | Workers retire at the input limit and recover from a worker exit between inputs without losing the next result. |
+| [generator_campaign](crates/austen-harness/tests/generator_campaign.rs) | The driver handles generator errors, deadlines, cancellation and findings in the correct order. |
 
 ## Specification oracle
 

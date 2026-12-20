@@ -196,8 +196,8 @@ fn binop_it(op: BinOp, a: IndexTerm, b: IndexTerm, bt: BaseType) -> IndexTerm {
 }
 
 proptest! {
-    // Both Cargo workspaces run this integration test from the same source.
-    // Look beside it for seeds instead of searching ancestors for a crate root.
+    // The checks workspace builds this test from outside its crate. Look beside
+    // the source for seeds instead of searching ancestors for a crate root.
     #![proptest_config(ProptestConfig::with_failure_persistence(
         FileFailurePersistence::WithSource("proptest-regressions")
     ))]

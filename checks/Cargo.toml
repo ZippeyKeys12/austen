@@ -8,7 +8,7 @@ publish = false
 autotests = false
 
 # Build the examples and their tests against this checkout, independently of
-# the product workspace, its development features and the installed CLI.
+# the product workspace and the installed CLI.
 [workspace]
 
 [[bin]]
@@ -21,21 +21,40 @@ name = "guide-generator"
 path = "../guide/extension/src/main.rs"
 test = false
 
+# Run the real harness in a subprocess with zero targets, an identity
+# target or a target that aborts. The two test shims are built from sources
+# kept beside the harness tests.
+[[bin]]
+name = "austen-harness"
+path = "../crates/austen-harness/src/main.rs"
+test = false
+
+[[bin]]
+name = "austen-harness-test-one"
+path = "../crates/austen-harness/tests/bin/austen-harness-test-one.rs"
+test = false
+
+[[bin]]
+name = "austen-harness-test-kill"
+path = "../crates/austen-harness/tests/bin/austen-harness-test-kill.rs"
+test = false
+
 [[test]]
 name = "guide"
 path = "tests/guide.rs"
 
 [dependencies]
 austen = { path = "../crates/austen" }
+austen-harness = { path = "../crates/austen-harness" }
 austen-lib = { path = "../crates/austen-lib", features = ["driver"] }
 austen-zero-biased-example = { path = "../guide/extension" }
 
 [dev-dependencies]
 assert_cmd = "2"
 austen-bennet = { path = "../crates/austen-bennet" }
-austen-harness = { path = "../crates/austen-harness" }
 austen-wickham = { path = "../crates/austen-wickham" }
 libafl = { version = "0.16.1", default-features = false }
+libc = "0.2"
 num-bigint = "0.4"
 num-rational = "0.4"
 proptest = "1"
@@ -43,9 +62,9 @@ serde_json = "1"
 strum = "0.28"
 tempfile = "3"
 
-# Share these test targets with the production workspace. Only the named
-# sources, their saved proptest regressions and the files listed under
-# `shared-files` are included in the export.
+# These tests are kept beside the crates they exercise, each with its saved
+# proptest regressions. The helper modules and specifications they need are
+# listed under `shared-files`.
 [[test]]
 name = "wire_roundtrip"
 path = "../crates/austen-lib/tests/wire_roundtrip.rs"
@@ -89,6 +108,46 @@ path = "../crates/austen-lib/tests/pointee_annotation.rs"
 [[test]]
 name = "owned_arrays"
 path = "../crates/austen-lib/tests/owned_arrays.rs"
+
+[[test]]
+name = "wire_echo"
+path = "../crates/austen-harness/tests/wire_echo.rs"
+
+[[test]]
+name = "parse_echo"
+path = "../crates/austen-harness/tests/parse_echo.rs"
+
+[[test]]
+name = "tape_echo"
+path = "../crates/austen-harness/tests/tape_echo.rs"
+
+[[test]]
+name = "post_echo"
+path = "../crates/austen-harness/tests/post_echo.rs"
+
+[[test]]
+name = "heap_base"
+path = "../crates/austen-harness/tests/heap_base.rs"
+
+[[test]]
+name = "mode"
+path = "../crates/austen-harness/tests/mode.rs"
+
+[[test]]
+name = "tally_accumulates"
+path = "../crates/austen-harness/tests/tally_accumulates.rs"
+
+[[test]]
+name = "forkserver_protocol"
+path = "../crates/austen-harness/tests/forkserver_protocol.rs"
+
+[[test]]
+name = "forkserver_direct_race"
+path = "../crates/austen-harness/tests/forkserver_direct_race.rs"
+
+[[test]]
+name = "generator_campaign"
+path = "../crates/austen-harness/tests/generator_campaign.rs"
 
 [[test]]
 name = "semantic_oracle"
@@ -165,6 +224,10 @@ path = "../crates/austen-wickham/tests/sink_args.rs"
 [package.metadata.austen]
 shared-files = [
     "../crates/austen-bennet/tests/common/mod.rs",
+    "../crates/austen-harness/tests/bin/austen-harness-test-one.rs",
+    "../crates/austen-harness/tests/bin/austen-harness-test-kill.rs",
+    "../crates/austen-harness/tests/echo/mod.rs",
+    "../crates/austen-harness/tests/parsing/mod.rs",
     "../crates/austen-wickham/tests/common/mod.rs",
     "../fixtures/regressions/bool_objects/spec.json",
     "../fixtures/specs/list.json",

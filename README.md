@@ -6,7 +6,7 @@ AustenTest is a Rust reimplementation of [Bennet](https://zain-k-aamer.com/paper
 
 **[Start with the quickstart](guide/quickstart/README.md)**: run the supplied examples, find a postcondition failure, and replay it.
 The examples include ready-made JSON specifications, so no CN installation is needed.
-[Run the public checks](TESTING.md) to verify this checkout against the examples.
+[Run the checks](TESTING.md) to verify this checkout against the examples.
 
 - **Generate from specifications:** derive generators from specifications describing values, pointers, and owned memory.
 - **Check the original specifications:** evaluate `requires` before calling C and `ensures` after it returns.
@@ -66,7 +66,7 @@ The [installation guide](guide/installation.md) describes the complete runtime i
 
 ## Building from source
 
-Clone the public source repository and install from its workspace:
+Clone the source repository and install from its workspace:
 
 ```sh
 git clone https://github.com/ZippeyKeys12/austen.git

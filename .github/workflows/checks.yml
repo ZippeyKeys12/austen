@@ -1,4 +1,4 @@
-# Check formatting, lint, build the workspace and run the public checks described in TESTING.md.
+# Check formatting, lint, build the workspace and run the checks described in TESTING.md.
 name: checks
 
 on:
@@ -93,5 +93,5 @@ jobs:
             checks
       - name: Build the workspace
         run: cargo build --workspace --locked
-      - name: Run the public checks
+      - name: Run the checks
         run: cargo test --locked --manifest-path checks/Cargo.toml

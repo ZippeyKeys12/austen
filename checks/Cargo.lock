@@ -166,6 +166,7 @@ dependencies = [
  "austen-wickham",
  "austen-zero-biased-example",
  "libafl",
+ "libc",
  "num-bigint",
  "num-rational",
  "proptest",

@@ -45,7 +45,7 @@ cargo install --path crates/austen --locked --features bennet,darcy,wickham
 
 The linker and runtime loader must select the same Z3 installation reported by `pkg-config`.
 For a custom Z3 prefix, set `PKG_CONFIG_PATH`, the native library search path, and the platform's runtime library path together.
-The repository retains Homebrew paths for macOS in `.cargo/config.toml`; the Dockerfile supplies its Linux paths through the environment.
+On macOS, Homebrew's `z3.pc` supplies the library search path; the Dockerfile supplies its Linux paths through the environment.
 See the [platform limitations](limitations.md) before choosing a host.
 
 For an installation that does not need Z3, select `--features bennet,wickham` instead.
