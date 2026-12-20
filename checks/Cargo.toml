@@ -98,6 +98,15 @@ path = "../crates/austen-harness/tests/semantic_oracle.rs"
 name = "quantified_extents"
 path = "../crates/austen-harness/tests/quantified_extents.rs"
 
+# Build helpers for the optional native tools.
+[[test]]
+name = "honggfuzz_sources"
+path = "../crates/austen-honggfuzz/tests/honggfuzz_sources.rs"
+
+[[test]]
+name = "libfuzzer_clang"
+path = "../crates/austen-libfuzzer/tests/libfuzzer_clang.rs"
+
 # Engine tests. The engines share test names such as `campaign_stats`, so
 # these target names carry the engine.
 [[test]]
@@ -152,7 +161,7 @@ path = "../crates/austen-wickham/tests/singleton_casts.rs"
 name = "wickham_sink_args"
 path = "../crates/austen-wickham/tests/sink_args.rs"
 
-# The helper modules and specifications the tests above compile or read.
+# The test helper modules and specifications the tests above compile or read.
 [package.metadata.austen]
 shared-files = [
     "../crates/austen-bennet/tests/common/mod.rs",

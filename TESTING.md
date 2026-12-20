@@ -88,6 +88,15 @@ They exercise the harness's interpretation of the original preconditions and pos
 | [semantic_oracle](crates/austen-harness/tests/semantic_oracle.rs) | Virtual pre-state writes, ownership, release and post-state reads. The tests distinguish a failed assertion from an unsupported judgment or a memory adapter error. |
 | [quantified_extents](crates/austen-harness/tests/quantified_extents.rs) | Empty, overlapping, sparse and wrapping ranges. The tests check which bytes the oracle claims and which memory accesses it attempts. |
 
+## Native tool builds
+
+These suites run on temporary source trees and stand-in compiler scripts, without downloading a fuzzer or installing Clang.
+
+| Suite | What it checks |
+| --- | --- |
+| [honggfuzz_sources](crates/austen-honggfuzz/tests/honggfuzz_sources.rs) | The build tracks platform-specific source files and link inputs and ignores generated objects, examples and Git metadata. |
+| [libfuzzer_clang](crates/austen-libfuzzer/tests/libfuzzer_clang.rs) | On Unix, the build finds a matching Clang C driver beside the C++ compiler or on the search path. Explicit overrides take precedence and invalid drivers fail. |
+
 ## Generators
 
 The first suite covers the interface through which any source supplies a campaign's inputs.
